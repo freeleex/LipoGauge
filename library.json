@@ -1,0 +1,35 @@
+{
+  "name": "LipoGauge",
+  "version": "0.3.1",
+  "description": "Battery percentage of a 1-cell LiPo from voltage alone: per-device load correction and learning, a Kalman filter on charge and drain, minutes left, empty detection and a self-adjusting voltage curve.",
+  "keywords": [
+    "battery",
+    "lipo",
+    "li-ion",
+    "state-of-charge",
+    "fuel-gauge",
+    "kalman",
+    "esp32"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/freeleex/LipoGauge"
+  },
+  "authors": [
+    {
+      "name": "Alex Maza",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": "*",
+  "platforms": "*",
+  "headers": "LipoGauge.h",
+  "export": {
+    "exclude": [
+      "test",
+      "tools",
+      "data"
+    ]
+  }
+}

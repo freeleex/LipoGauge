@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  native-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Native tests
+        run: pio test -e native
+
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Compile ESP32Basic
+        run: >-
+          pio ci examples/ESP32Basic/ESP32Basic.ino --lib=. --board=esp32-s3-devkitc-1
+          --project-option="platform=espressif32@6.9.0"
+      - name: Compile CustomCurve
+        run: >-
+          pio ci examples/CustomCurve/CustomCurve.ino --lib=. --board=esp32-s3-devkitc-1
+          --project-option="platform=espressif32@6.9.0"
+
+  arduino-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/arduino-lint-action@v2
+        with:
+          library-manager: submit
+          compliance: strict

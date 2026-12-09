@@ -1,12 +1,26 @@
 # LipoGauge
 
-Battery percentage of a single-cell LiPo from its voltage alone: no current sensor, no
-fuel-gauge chip. A small Kalman filter carries the charge and a drain rate for the base load
-and for each load of the device, corrects the voltage for the loads, learns each load's step
-and drain per device, skips the voltage while a load settles, gives minutes left, never lets
-the shown percentage rise on battery, and detects an empty cell. After each full discharge it
-moves its voltage curve toward the battery's own. Pure C++11 with no Arduino dependency: the
-app reads the ADC, sets the loads and stores what the gauge learns.
+A battery percentage you can trust, for boards that only measure the battery's voltage.
+
+Most ESP32 and Arduino boards with a LiPo read the battery through a voltage divider, and most
+code turns that voltage into a percentage with a generic table. That table is for a battery at
+rest. Under load the voltage sags, so the device shows 15 % while it still has 80 %, jumps when
+the wifi turns on and climbs back when it turns off.
+
+LipoGauge fixes that in software, with no extra hardware:
+
+- **Corrects for what the device is doing.** It finds loads from the voltage itself, so a load
+  the app never declares is still added back. There is nothing to declare to get started.
+- **Takes an optional hint.** Declaring a load is for a small or slow one (a dimmer backlight,
+  under the 20 mV detection threshold) or one the app wants learned by name: the gauge learns
+  its step and drain per device.
+- **Learns your battery.** After each full discharge, the voltage curve moves toward this
+  battery's own.
+- **Steady numbers.** A small Kalman filter blends voltage and time: the percentage falls
+  smoothly, never rises on battery, and gives **minutes left**.
+- **Knows when it's empty**, so the device can shut down cleanly instead of browning out.
+
+Pure C++11, no Arduino dependency: your code reads the ADC and saves what the gauge learns.
 
 **It is not a fuel gauge.** There is no current measurement: the estimate comes from voltage
 and time, so it is only as good as the curve and the learned rates. If your board has a
@@ -24,7 +38,8 @@ through an ADC divider.
 ## Quick start
 
 The full sketch is [`examples/ESP32Basic/ESP32Basic.ino`](examples/ESP32Basic/ESP32Basic.ino):
-battery on an ADC pin through a 1:2 divider, one optional load, one reading every 5 s.
+battery on an ADC pin through a 1:2 divider, loads detected automatically, one reading every
+5 s. Nothing has to be declared to get started.
 
 ```cpp
 #include <LipoGauge.h>
@@ -32,12 +47,7 @@ battery on an ADC pin through a 1:2 divider, one optional load, one reading ever
 
 Preferences prefs;
 LipoGauge gauge;
-int radioLoad;
-bool radioOn = false;
 
-void onStepLearned(int id, int stepMv) {
-  if (id == radioLoad) prefs.putInt("radioStep", stepMv);
-}
 void onRatesLearned(const float *rates, int count) {
   prefs.putBytes("rates", rates, count * sizeof(float));
 }
@@ -47,13 +57,10 @@ void onCurveLearned(const int16_t *mv, int count) {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(0, INPUT_PULLUP);  // BOOT on a DevKitC: hold for the radio load
   prefs.begin("lipogauge", false);
 
-  // Restore in this order: loads, steps, rates, curve, then the callbacks.
-  radioLoad = gauge.addLoad(60);  // +60 mV: the radio lowers the voltage
-  gauge.setLoadStep(radioLoad, prefs.getInt("radioStep", 60));
-
+  // Restore what the gauge learned: the base rate, then the detected loads' rate last, then
+  // the curve, then the callbacks.
   size_t n = prefs.getBytesLength("rates");
   float rates[LipoGauge::MAX_STATE];
   if (n > 0 && n <= sizeof(rates) && prefs.getBytes("rates", rates, n) == n) {
@@ -65,7 +72,6 @@ void setup() {
     gauge.setCurveMv(curve, (int)(n / sizeof(int16_t)));
   }
 
-  gauge.onLearned(onStepLearned);
   gauge.onRatesLearned(onRatesLearned);
   gauge.onCurveLearned(onCurveLearned);
 }
@@ -76,32 +82,46 @@ void loop() {
   if (now - lastRead < 5000) return;
   lastRead = now;
 
-  bool on = digitalRead(0) == LOW;
-  if (on != radioOn) {
-    radioOn = on;
-    gauge.setLoad(radioLoad, radioOn, now);
-  }
-  gauge.update(now, readBatteryMv());  // battery mV, divider already undone
-
+  gauge.update(now, readBatteryMv());  // the loads are already in the voltage
   Serial.printf("%d%%, %s, %d min left\n", gauge.percent(),
                 gauge.charging() ? "charging" : "on battery", gauge.minutesLeft());
   if (gauge.empty()) esp_deep_sleep_start();
 }
 ```
 
+Declaring a load is optional: a hint for a small or slow one (a dimmer backlight whose dip is
+under the 20 mV threshold) or one the app wants learned by name. Give it an id before
+`setRates()`, so stored rates land in its slot, and tell the gauge only when it changes:
+
+```cpp
+int backlight = gauge.addLoad(20);          // in setup(), before setRates()
+gauge.setLoadStep(backlight, storedStep);   // what was learned, in mV
+// in loop(), when the state changes:
+gauge.setLoad(backlight, backlightOn, now);
+```
+
+Detection still covers everything else, and a declared change near a detected step takes that
+step back so the two do not double. Call `setLoadState(id, on)` before the first reading for a
+declared load that is already on at boot, so power-up is not learned as a change.
+
 `readBatteryMv()` averages `analogReadMilliVolts()` and multiplies by the divider; the example
-shows a 1:2 divider and 16 samples. Call `setLoad()` only when a load changes, and
-`setLoadState()` before the first reading for a load that is already on at boot, so boot is not
-learned as a step.
+shows a 1:2 divider and 16 samples. `percent()` is -1 before the first reading, `low()` is
+hysteretic (15 % down, 18 % up, never on USB), and `minutesLeft()` is -1 until 20 battery
+minutes, on USB, or while the drain is not positive. `setFake(mv)` / `clearFake()` override the
+reading for development: a fake is already corrected and is never learned from or counted as
+empty. `correctedMv()` is there for a discharge log; `baseRate()`, `loadRate()` and `autoRate()`
+report the learned drains.
 
 ## Persistence
 
 The library stores nothing itself; the app keeps what it learns. At boot, in this order:
 
 1. `Preferences::begin()` (or your own storage).
-2. `addLoad()` for every load, always in the same order: an id is its position.
+2. `addLoad()` for each declared load (none is fine), always in the same order: an id is its
+   position.
 3. `setLoadStep()` with each stored step (an `int`, in mV).
-4. `setRates()` with the stored floats: the base rate, then one per load, in %/min.
+4. `setRates()` with the stored floats: the base rate, then one per declared load, then the
+   detected loads' rate last, in %/min.
 5. `setCurveMv()` with the stored voltages, 100 % first, as `int16_t`.
 6. Register `onLearned()`, `onRatesLearned()` and `onCurveLearned()` before the first
    `update()`.
@@ -109,8 +129,12 @@ The library stores nothing itself; the app keeps what it learns. At boot, in thi
 Save the step the callback reports, `count * sizeof(float)` bytes from `onRatesLearned`, and
 `count * sizeof(int16_t)` bytes from `onCurveLearned`. Both `setRates()` and `setCurveMv()`
 validate what comes back: non-finite or absurd rates are ignored, a wrong curve count or one
-that is not strictly decreasing is refused. The percentage needs no saving; it is measured
-again from the first reading.
+that is not strictly decreasing is refused. A rate array stored before 0.4 (base and the
+declared loads, without the detected slot) restores the same way; the new slot starts at 0.
+The detected slot is last, so adding a declared load in a later firmware shifts it: store the
+declared load count with the rates and rebuild the array when it changes, or the old detected
+rate lands in the new load's slot. The percentage needs no saving; it is measured again from
+the first reading.
 
 ## How it works
 
@@ -121,38 +145,64 @@ decreasing, percentages starting at 100 and ending at 0; an invalid curve falls 
 default.
 
 **Load correction and learning.** The corrected voltage is the raw reading plus the step of
-every active load. A step is positive when the load lowers the voltage (wifi: +60 mV) and
-negative when it gives voltage back (saving: -25 mV). A change restarts the raw average and
-opens a learn window; after 30 s the average before and after the change gives the step, and
-the stored value moves a quarter of the way to it, keeping its sign. Two loads changing at the
-same instant are not learned. The step is one value per load, even though a load's drop grows
-near empty.
+every active declared load and the offset of every detected one. A declared step is positive
+when the load lowers the voltage (wifi: +60 mV) and negative when it gives voltage back
+(saving: -25 mV). A declared change restarts the raw average and opens a learn window; after
+30 s the average before and after the change gives the step, and the stored value moves a
+quarter of the way to it, keeping its sign. Two declared loads changing at the same instant
+are not learned. The step is one value per load, even though a load's drop grows near empty.
 
-**Kalman filter.** The state is the charge in % plus a base drain and one drain per load, in
-%/min. Every reading predicts the charge with the active rates, then measures it against the
-curve's percentage weighted by the curve's local slope: 15 mV of noise costs little charge on
-a steep segment, so the voltage is trusted there and time where the curve is flat. The shown
-percentage never rises on battery. After USB or a fake reading the filter restarts from the
-next battery reading and keeps the learned rates. A gap over 10 minutes predicts only; a gap
-over an hour also resets the charge covariance.
+**Automatic load detection.** A load does not have to be declared: the voltage shows it when
+it switches. A jump of at least the `setAutoStepMv()` threshold (20 mV by default) between two
+readings is a step when the next reading holds at least 60 % of it in the same direction; the
+gauge measures its size against the three readings before it and adds the step back to every
+later reading until a step the other way closes the closest open load, within 40 % of its size.
+The readings around the step must be at most 15 s apart (`LIPO_AUTO_MAX_GAP_MS`): with the
+app's 5 s reading they always are, but a pause or a sleep longer than that starts the
+detector's history over, with the open loads left as they were. A one-minute discharge log
+therefore shows no detected steps at all. Up to 8 loads stay open; a ninth drops the oldest.
+`autoOffsetMv()` and `autoOpenCount()` report them.
 
-**Settle window.** For 60 s after a load change only time counts, so a wifi dip does not reach
-the screen. After the window the voltage is used again.
+A detected step adds one drain rate slot, last in `setRates()` and `onRatesLearned()`, active
+while a detected load is drawing current: a positive offset, a load that lowers the voltage. An
+entry the other way (a dimmed screen, saving mode) gives voltage back and adds nothing to the
+drain. A declared load that changes within 10 s of a detected step takes the step back, because
+the declared load's own step already corrects it. USB, a fake reading or a gap over an hour
+clears the open loads and the readings they were measured from.
+
+**Kalman filter.** The state is the charge in % plus a drain in %/min: a base rate, one rate
+per declared load and one for the detected loads, added while the load is on (so saving's rate
+is negative; the detected one only while a detected load is drawing current). Every reading
+predicts the charge with the active rates, then measures it against the curve's percentage
+weighted by the curve's local slope: 15 mV of noise costs little charge on a steep segment, so
+the voltage is trusted there and time where the curve is flat. The shown percentage never
+rises on battery. After USB or a fake reading the filter restarts from the next battery reading
+and keeps the learned rates. A gap over 10 minutes predicts only; a gap over an hour also
+resets the charge covariance. The rates are reported to the app at most every 10 battery
+minutes and only when one moved by more than 5 %.
+
+**Settle window.** For 60 s after a declared load change only time counts, so a wifi dip does
+not reach the screen. A detected step does not open one: its size is measured against the
+readings before it and added back from the next reading, 5 s later, so the reading that made the
+jump is still the raw voltage and no holding of the percentage follows.
 
 **Empty.** Three real battery readings in a row at or below the curve's 0 % point declare
-`empty()`. USB and fake readings reset the count.
+`empty()`. The voltage checked is the cell's own: the raw reading with the declared loads added
+back, without any detected offset, so a detected load drawing current can neither hide empty
+nor fake it. USB and fake readings reset the count.
 
 **Self-adjusting curve.** A full discharge (charged, then unplugged at or above `fullMv`,
-4000 mV by default) is recorded once a battery minute. USB, a fake reading or a run under 30
-battery minutes discards it. The 384-sample buffer halves its detail when full, keeping every
-recorded minute; at empty each point above 0 % moves a quarter of the way to the average
-corrected voltage of the samples within 2 points of it. The 0 % point stays put, and a curve
-that would no longer be strictly decreasing is dropped whole.
+4000 mV by default) is recorded once a battery minute. The recording also notes whether a
+detected load was drawing current, so its rate is integrated like a declared load's. USB, a
+fake reading or a run under 30 battery minutes discards it. The 384-sample buffer halves its
+detail when full, keeping every recorded minute; at empty each point above 0 % moves a quarter
+of the way to the average corrected voltage of the samples within 2 points of it. The 0 % point
+stays put, and a curve that would no longer be strictly decreasing is dropped whole.
 
 ## Accuracy
 
-Replays of the two discharges that produced the default curve, with the clip's steps fixed at
-+81 mV (wifi) and -27 mV (saving):
+Replays of the two one-minute discharges that produced the default curve, with the clip's
+steps fixed at +81 mV (wifi) and -27 mV (saving):
 
 - 2026-12-07: mean absolute error 3.9 points, max 7.3, biggest jump 2; empty at row 188,
   before the log runs down to its 2.94 V brown-out.
@@ -161,10 +211,24 @@ Replays of the two discharges that produced the default curve, with the clip's s
   clip saw at its 5-s rate but a 1-minute log can't show). At minute 60, `minutesLeft()` says 56
   against the 50 weighted minutes the clip still ran.
 
+The 2026-12-08 5 s log (1,483 readings, about 2 h) shows that the voltage alone finds all four
+wifi pulses at the reading they switch; the single -110 mV spike near minute 40 is rejected,
+and the real 15 s dip at minute 111.1 (not wifi) is the only other pair of events. No load is
+left open at the end. Against the shared weighted reference, sampled once a minute:
+
+| run | mean | max | biggest minute jump |
+| --- | ---: | ---: | ---: |
+| detected loads only | 3.0 | 7.6 | 2 |
+| declared wifi/saving only | 3.4 | 9.5 | 2 |
+| no correction | 4.0 | 9.5 | 4 |
+
+With the declared loads on too, no detected step is applied at a wifi change and the result is
+the declared run (mean 3.4, max 9.5).
+
 The reference is **not** a coulomb count: each minute is weighted by assumed state weights
 (normal 1, saving 0.52, wifi 1.5) and normalised to 0 % at the end. The 0.52 is the factor that
-makes both discharges hold the same capacity. Read these numbers as regression evidence for the
-filter, not as accuracy against a current meter.
+makes both one-minute discharges hold the same capacity. Read these numbers as regression
+evidence for the filter, not as accuracy against a current meter.
 
 From a curve deliberately 60 mV too high, six full-discharge replays move the curve to a mean
 distance of 21.2 mV from the default and the weighted mean error from 8.63 to 3.00 points,
@@ -180,13 +244,22 @@ against 2.63 with the default curve.
 - Voltage-only: in the flat part of the curve (roughly 50-30 %) the estimate leans on time and
   the learned rate, so a wrong rate still moves the percentage there.
 - A load used for only a few minutes leaves a rough drain rate until it has been on longer.
+- A detected step under 20 mV is not seen and is better declared; two loads that switch in the
+  same reading look like one step; a load that ramps over several readings is not a step.
+- Detection needs the readings around a step at most 15 s apart, so read the battery at a
+  steady rate. A load that switches off during a long pause stays open (its offset keeps
+  reading high) until USB, a fake reading or a gap over an hour; or call `setAutoLoads(false)`
+  and declare the loads.
 
 ## Data
 
-`data/` holds the two full discharges that produced the default curve, normalised to
-`t_s,raw_mv,saving,wifi`, one line a minute; `saving` and `wifi` are 1 while that state is on.
-`tools/discharge_header.py` regenerates `test/test_lipogauge/discharges.h` from them, and the
-native test replays both through the gauge.
+`data/` holds the two one-minute full discharges that produced the default curve plus a third
+full discharge of 2026-12-08 at one line per 5 s reading, all normalised to
+`t_s,raw_mv,saving,wifi`; `saving` and `wifi` are 1 while that state is on. The fine log is not
+the one-minute 08 discharge: it is the third full discharge of that day, four wifi pulses,
+ending at 3293 mV before the clip's empty. `tools/discharge_header.py` regenerates
+`test/test_lipogauge/discharges.h` from them, and the native test replays all three through
+the gauge.
 
 ## Tests and development
 
@@ -207,9 +280,10 @@ pio ci examples/CustomCurve/CustomCurve.ino --lib=. --board=esp32-s3-devkitc-1 \
     --project-option="platform=espressif32@6.9.0"
 ```
 
-The native suite is 57 tests: curve maths, load learning, the filter, persistence, the
-self-adjusting curve and the two discharge replays. The CI workflow runs them, compiles both
-examples, and runs `arduino-lint --library-manager submit --compliance strict`.
+The native suite is 74 tests: curve maths, load learning, automatic detection, the filter,
+persistence, the self-adjusting curve and the three discharge replays. The CI workflow runs
+them, compiles both examples, and runs `arduino-lint --library-manager submit --compliance
+strict`.
 
 ## Licence
 

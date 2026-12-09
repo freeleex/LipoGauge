@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 - 2026-12-09
+
+- Loads are detected automatically from the voltage: a step of at least 20 mV between readings at most 15 s apart is added back until it returns, and the detected loads get their own learned drain rate. Declaring a load is now an optional hint for a small or slow one.
+- Empty is checked on the cell's own voltage, without the detected offsets, so a detected load can neither hide nor fake it.
+- A 5 s discharge fixture joins the two one-minute logs, and its replay tests cover detection, coexistence with declared loads and the weighted reference.
+
 ## 0.3.1 - 2026-12-08
 
 - Review fixes: long-session decimation, clock stepping back, fake readings in the averages, step sign, curve validation, empty at the curve's 0 %, internal helpers out of the public header.

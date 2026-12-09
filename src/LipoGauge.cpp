@@ -137,7 +137,7 @@ LipoGauge::LipoGauge(const LipoGaugeCurve &curve) {
     for (int j = 0; j < MAX_STATE; j++) P_[i][j] = 0.0f;
     P_[i][i] = i == 0 ? FILTER_CHARGE_VARIANCE : FILTER_RATE_VARIANCE;
   }
-  for (int i = 0; i <= MAX_LOADS; i++) reported_[i] = x_[1 + i];
+  for (int i = 0; i < MAX_STATE - 1; i++) reported_[i] = x_[1 + i];
 }
 
 int LipoGauge::addLoad(int stepMv) {
@@ -155,7 +155,7 @@ void LipoGauge::onRatesLearned(void (*callback)(const float *rates, int count)) 
 
 void LipoGauge::setRates(const float *rates, int count) {
   if (!rates) return;
-  if (count > MAX_LOADS + 1) count = MAX_LOADS + 1;
+  if (count > MAX_STATE - 1) count = MAX_STATE - 1;
   for (int i = 0; i < count; i++) {
     float rate = rates[i];
     if (!isfinite(rate) || rate > FILTER_RATE_LIMIT || rate < -FILTER_RATE_LIMIT) continue;
@@ -167,6 +167,8 @@ void LipoGauge::setRates(const float *rates, int count) {
 float LipoGauge::baseRate() const { return x_[1]; }
 
 float LipoGauge::loadRate(int id) const { return id >= 0 && id < loadCount_ ? x_[2 + id] : 0.0f; }
+
+float LipoGauge::autoRate() const { return x_[2 + loadCount_]; }
 
 int LipoGauge::loadStep(int id) const {
   return id >= 0 && id < loadCount_ ? loads_[id].stepMv : 0;
@@ -186,6 +188,11 @@ void LipoGauge::onLearned(void (*callback)(int id, int stepMv)) { learned_ = cal
 
 void LipoGauge::setLoad(int id, bool on, uint32_t now) {
   if (id < 0 || id >= loadCount_ || loads_[id].on == on) return;
+  // A declared load changing beside a detected step takes that step back: its own step is the
+  // correction, so the auto offset must not double it.
+  undoAuto(now);
+  declaredSeen_ = true;
+  declaredAt_ = now;
   loads_[id].on = on;
   // A second change at the same instant (before any reading) mixes two steps into one: drop
   // the window instead of learning either.
@@ -203,9 +210,172 @@ void LipoGauge::setLoad(int id, bool on, uint32_t now) {
   learnAt_ = now;
 }
 
+void LipoGauge::setAutoLoads(bool on) {
+  if (autoOn_ == on) return;
+  autoOn_ = on;
+  restartAuto();
+}
+
+void LipoGauge::setAutoStepMv(int mv) { autoStepMv_ = mv; }
+
+int LipoGauge::autoOffsetMv() const { return autoOffset_; }
+
+int LipoGauge::autoOpenCount() const { return autoCount_; }
+
 void LipoGauge::setFake(int mv) { fakeMv_ = mv; }
 
 void LipoGauge::clearFake() { fakeMv_ = -1; }
+
+// USB, a fake reading, a long gap or detection off: no detected load survives, and readings
+// from before the break cannot confirm a step after it.
+void LipoGauge::restartAuto() {
+  autoCount_ = 0;
+  autoOffset_ = 0;
+  autoRawCount_ = 0;
+  autoPending_ = false;
+  autoLogCount_ = 0;
+}
+
+// Appends an open load; with MAX_AUTO_LOADS already open, the oldest is dropped.
+void LipoGauge::addAuto(int offset) {
+  if (autoCount_ >= MAX_AUTO_LOADS) {
+    autoOffset_ -= auto_[0].offset;
+    for (int i = 1; i < autoCount_; i++) auto_[i - 1] = auto_[i];
+    autoCount_--;
+  }
+  auto_[autoCount_].offset = offset;
+  autoCount_++;
+  autoOffset_ += offset;
+}
+
+void LipoGauge::removeAuto(int index) {
+  if (index < 0 || index >= autoCount_) return;
+  autoOffset_ -= auto_[index].offset;
+  for (int i = index + 1; i < autoCount_; i++) auto_[i - 1] = auto_[i];
+  autoCount_--;
+}
+
+// A confirmed step closes the closest open load of the same size (a load turning off), or opens
+// one (a load turning on). Each step is logged so a declared load changing beside it can undo it.
+void LipoGauge::applyAuto(int size, uint32_t at) {
+  int magnitude = size < 0 ? -size : size;
+  int match = -1;
+  int best = 0;
+  for (int i = 0; i < autoCount_; i++) {
+    int entry = auto_[i].offset;
+    if (entry * size <= 0) continue;  // the step must undo this load's own step
+    int open = entry < 0 ? -entry : entry;
+    int gap = magnitude > open ? magnitude - open : open - magnitude;
+    if (gap * 5 > open * 2) continue;  // more than 40 % away: another load
+    if (match < 0 || gap < best) {
+      match = i;
+      best = gap;
+    }
+  }
+  int value;
+  int dropped = 0;
+  bool opened = match < 0;
+  if (match >= 0) {
+    value = auto_[match].offset;
+    removeAuto(match);
+  } else {
+    value = -size;
+    if (autoCount_ >= MAX_AUTO_LOADS) dropped = auto_[0].offset;
+    addAuto(value);
+  }
+  if (autoLogCount_ >= MAX_AUTO_LOG) {
+    for (int i = 1; i < autoLogCount_; i++) autoLog_[i - 1] = autoLog_[i];
+    autoLogCount_--;
+  }
+  AutoLog &log = autoLog_[autoLogCount_++];
+  log.at = at;
+  log.value = value;
+  log.dropped = dropped;
+  log.opened = opened;
+}
+
+// A declared load that changed within 10 s of an applied step already corrects the voltage:
+// unwind that step. Newest first, so an open and the close that followed it come apart in order.
+void LipoGauge::undoAuto(uint32_t now) {
+  for (int i = autoLogCount_ - 1; i >= 0; i--) {
+    if ((int32_t)(now - autoLog_[i].at) > (int32_t)LIPO_AUTO_COEXIST_MS) continue;
+    if (autoLog_[i].opened) {
+      for (int j = autoCount_ - 1; j >= 0; j--) {
+        if (auto_[j].offset == autoLog_[i].value) {
+          removeAuto(j);
+          break;
+        }
+      }
+      if (autoLog_[i].dropped != 0) addAuto(autoLog_[i].dropped);
+    } else {
+      addAuto(autoLog_[i].value);
+    }
+  }
+  autoLogCount_ = 0;
+}
+
+// The detected-load rate is a load drawing current, which a positive offset adds back; an entry
+// the other way gives voltage back (a dimmed screen, saving) and draws nothing extra.
+bool LipoGauge::autoDrawing() const {
+  for (int i = 0; i < autoCount_; i++) {
+    if (auto_[i].offset > 0) return true;
+  }
+  return false;
+}
+
+// One reading in: confirm the step at the previous reading, then look for a jump here. A jump
+// alone is not a load: the next reading must hold at least 0.6 of it.
+void LipoGauge::stepAuto(uint32_t now, int rawMv, bool real) {
+  if (!autoOn_ || !real) return;  // USB and a fake are not the cell; a restart cleared them
+  // The app reads every 5 s. Across a longer gap the cell itself has moved, so the readings
+  // around it cannot form a step: the history and a pending jump start over. Open loads stay;
+  // they are already part of the correction.
+  uint32_t lastAt = now;
+  if (autoPending_) lastAt = autoPendingAt_;
+  else if (autoRawCount_ > 0) lastAt = autoRawAt_[autoRawCount_ - 1];
+  if (now - lastAt > LIPO_AUTO_MAX_GAP_MS) {
+    autoRawCount_ = 0;
+    autoPending_ = false;
+  }
+  if (autoPending_) {
+    int jump = autoPendingStep_;
+    int next = rawMv - autoPendingBefore_;
+    int magnitude = jump < 0 ? -jump : jump;
+    bool holds = next != 0 && (next > 0) == (jump > 0) &&
+                 (next < 0 ? -next : next) * 5 >= magnitude * 3;
+    if (holds) {
+      int size = (autoPendingRaw_ + rawMv) / 2 - autoPendingBefore_;
+      int32_t apart = (int32_t)(autoPendingAt_ - declaredAt_);
+      if (apart < 0) apart = -apart;
+      if (!declaredSeen_ || apart > (int32_t)LIPO_AUTO_COEXIST_MS) {
+        applyAuto(size, autoPendingAt_);
+      }
+    }
+    autoPending_ = false;
+  }
+  if (autoRawCount_ >= 3) {
+    int step = rawMv - autoRaw_[2];
+    int jump = step < 0 ? -step : step;
+    if (jump >= autoStepMv_) {
+      autoPending_ = true;
+      autoPendingRaw_ = rawMv;
+      autoPendingBefore_ = (autoRaw_[0] + autoRaw_[1] + autoRaw_[2]) / 3;
+      autoPendingStep_ = step;
+      autoPendingAt_ = now;
+    }
+  }
+  if (autoRawCount_ < 3) {
+    autoRawAt_[autoRawCount_] = now;
+    autoRaw_[autoRawCount_++] = rawMv;
+  } else {
+    autoRawAt_[0] = autoRawAt_[1];
+    autoRawAt_[1] = autoRawAt_[2];
+    autoRawAt_[2] = now;
+    autoRaw_[0] = autoRaw_[1];
+    autoRaw_[1] = autoRaw_[2];
+    autoRaw_[2] = rawMv;
+  }
+}
 
 void LipoGauge::update(uint32_t now, int rawMv) {
   bool wasCharging = charging_;  // before this reading: true on the first one after USB
@@ -238,11 +408,20 @@ void LipoGauge::update(uint32_t now, int rawMv) {
   bool fake = fakeMv_ >= 0;
   // The first real reading after a fake must not average the fake voltage in.
   bool afterFake = wasFake_ && !fake;
-  // A fake reading is already the normal-state voltage the curve expects.
-  correctedMv_ = fake ? sample : lipoCorrectedMv(sample, loads_, loadCount_);
   // A load change also restarts the average: readings from before it, or from the dip right
   // after it, must not linger. So does the first battery reading after USB or a fake.
   bool restart = usb || charging_ || fake || afterFake;
+  // The detector keeps its own history: USB, a fake and a long gap start it over, and a step
+  // it confirms adds to the corrected voltage before this reading is measured.
+  bool autoRestart = restart || restartPending_;
+  if (!autoRestart) {
+    int32_t sinceFilter = (int32_t)(now - filterAt_);
+    autoRestart = sinceFilter > (int32_t)FILTER_GAP_RESTART_MS;
+  }
+  if (autoRestart) restartAuto();
+  stepAuto(now, sample, !usb && !fake);
+  // A fake reading is already the normal-state voltage the curve expects.
+  correctedMv_ = fake ? sample : lipoCorrectedMv(sample, loads_, loadCount_) + autoOffset_;
   // The raw average keeps the load in, to compare the voltage before and after a step.
   if (restart || rawAverageMv_ < 0 || rawReset_) {
     rawAverageMv_ = sample;
@@ -305,11 +484,13 @@ void LipoGauge::update(uint32_t now, int rawMv) {
   charging_ = usb;
   low_ = !usb && lipoLow(percent_, low_);
 
-  // A real battery reading at 0 % of this curve: three in a row and the charge is gone.
+  // A real battery reading at 0 % of this curve: three in a row and the charge is gone. A
+  // detected offset must neither hide nor fake it: the cell's own voltage is the raw one with
+  // only the declared loads added back.
   bool real = fakeMv_ < 0;
   int emptyMv = curveMv_[curve_.count - 1];
   if (!real || usb) emptyCount_ = 0;
-  else lipoEmpty(correctedMv_, emptyCount_, emptyMv);
+  else lipoEmpty(lipoCorrectedMv(sample, loads_, loadCount_), emptyCount_, emptyMv);
 
   // A full discharge is the one run that measures the curve against this battery: sample it
   // once a battery minute from the unplug and adjust the curve when the cell runs out. USB or
@@ -352,6 +533,7 @@ float LipoGauge::currentRate() const {
   for (int i = 0; i < loadCount_; i++) {
     if (loads_[i].on) rate += x_[2 + i];
   }
+  if (autoDrawing()) rate += x_[2 + loadCount_];
   return rate;
 }
 
@@ -374,6 +556,7 @@ void LipoGauge::restartFilter(int correctedMv, uint32_t now) {
 // slots, so P <- F P F^T only rewrites column 0 of FP, from those columns.
 void LipoGauge::predict(float minutes) {
   int n = stateCount();
+  bool drawing = autoDrawing();
   x_[0] -= currentRate() * minutes;
   float fp[MAX_STATE][MAX_STATE];
   for (int j = 0; j < n; j++) {
@@ -381,6 +564,7 @@ void LipoGauge::predict(float minutes) {
     for (int i = 0; i < loadCount_; i++) {
       if (loads_[i].on) fp[0][j] -= minutes * P_[2 + i][j];
     }
+    if (drawing) fp[0][j] -= minutes * P_[2 + loadCount_][j];
     for (int i = 1; i < n; i++) fp[i][j] = P_[i][j];
   }
   for (int i = 0; i < n; i++) {
@@ -388,6 +572,7 @@ void LipoGauge::predict(float minutes) {
     for (int k = 0; k < loadCount_; k++) {
       if (loads_[k].on) column0 -= minutes * fp[i][2 + k];
     }
+    if (drawing) column0 -= minutes * fp[i][2 + loadCount_];
     P_[i][0] = column0;
     for (int j = 1; j < n; j++) P_[i][j] = fp[i][j];
   }
@@ -420,8 +605,9 @@ void LipoGauge::measure(int correctedMv) {
 // so a small floor stands in.
 void LipoGauge::reportRates() {
   if (!rates_ || callMin_ < FILTER_REPORT_MIN) return;
+  int count = stateCount() - 1;  // the base, the loads and the auto load
   bool changed = false;
-  for (int i = 0; i <= loadCount_; i++) {
+  for (int i = 0; i < count; i++) {
     float last = reported_[i];
     float moved = x_[1 + i] - last;
     if (moved < 0) moved = -moved;
@@ -432,8 +618,8 @@ void LipoGauge::reportRates() {
   }
   if (!changed) return;
   callMin_ = 0.0f;
-  for (int i = 0; i <= loadCount_; i++) reported_[i] = x_[1 + i];
-  rates_(x_ + 1, 1 + loadCount_);
+  for (int i = 0; i < count; i++) reported_[i] = x_[1 + i];
+  rates_(x_ + 1, count);
 }
 
 void LipoGauge::onCurveLearned(void (*callback)(const int16_t *mv, int count)) {
@@ -494,10 +680,11 @@ void LipoGauge::addSessionSample(uint16_t minutes, int correctedMv) {
     carried += decimateSession();
     minutes = carried > 65535 ? 65535 : (uint16_t)carried;
   }
-  uint8_t mask = 0;
+  uint16_t mask = 0;
   for (int i = 0; i < loadCount_; i++) {
     if (loads_[i].on) mask |= 1 << i;
   }
+  if (autoDrawing()) mask |= 1 << loadCount_;
   session_[sessionCount_].minutes = minutes;
   session_[sessionCount_].mask = mask;
   session_[sessionCount_].mv = (int16_t)correctedMv;
@@ -540,6 +727,7 @@ void LipoGauge::adjustCurve() {
     for (int i = 0; i < loadCount_; i++) {
       if (session_[k].mask & (1 << i)) rate += x_[2 + i];
     }
+    if (session_[k].mask & (1 << loadCount_)) rate += x_[2 + loadCount_];
     total += rate * session_[k].minutes;
   }
   if (total <= 0) return;  // no used charge to scale the run with
@@ -563,6 +751,7 @@ void LipoGauge::adjustCurve() {
         for (int l = 0; l < loadCount_; l++) {
           if (session_[k].mask & (1 << l)) rate += x_[2 + l];
         }
+        if (session_[k].mask & (1 << loadCount_)) rate += x_[2 + loadCount_];
         used += rate * session_[k].minutes;
         float truePct = 100.0f * (1.0f - used / total);
         float diff = truePct - pct;

@@ -1,6 +1,6 @@
 """Turn the recorded discharge fixtures into the header the native replay test includes.
 
-The fixtures in data are the clip's own logs, normalised to
+The fixtures in data/ are the clip's own logs, normalised to
 t_s,raw_mv,saving,wifi and stripped of serial noise. Run this after changing one:
 
     python3 tools/discharge_header.py
@@ -17,6 +17,7 @@ OUT = ROOT / "test/test_lipogauge/discharges.h"
 FIXTURES = [
     ("DISCHARGE_2026_12_07", "discharge-2026-12-07.csv"),
     ("DISCHARGE_2026_12_08", "discharge-2026-12-08.csv"),
+    ("DISCHARGE_2026_12_08_5S", "discharge-2026-12-08-5s.csv"),
 ]
 
 

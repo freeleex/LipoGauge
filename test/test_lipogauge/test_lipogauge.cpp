@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unity.h>
 
@@ -361,10 +362,11 @@ void test_gauge_set_rates_restores_before_and_after_add_load() {
   TEST_ASSERT_EQUAL_FLOAT(0.7f, late.baseRate());
   TEST_ASSERT_EQUAL_FLOAT(0.0f, late.loadRate(lwifi));
   TEST_ASSERT_EQUAL_FLOAT(0.0f, late.loadRate(lsaving));
-  const float extra[] = {0.7f, 0.4f, -0.3f, 9.0f};
-  late.setRates(extra, 4);  // more rates than the state has: the extras are ignored
+  const float extra[] = {0.7f, 0.4f, -0.3f, 9.0f, 8.0f};
+  late.setRates(extra, 5);  // the 4th is the detected loads' rate; the 5th has no slot
   TEST_ASSERT_EQUAL_FLOAT(0.4f, late.loadRate(lwifi));
   TEST_ASSERT_EQUAL_FLOAT(-0.3f, late.loadRate(lsaving));
+  TEST_ASSERT_EQUAL_FLOAT(9.0f, late.autoRate());
 }
 
 // Preferences can come back corrupt: a rate that is not finite or beyond +-20 %/min is not
@@ -622,7 +624,7 @@ static float drawWeight(const Sample &row) {
 
 // The charge % the physics says after each row, normalised so the last row is 0 %.
 static void referenceCharge(const Sample *rows, int count, float *out) {
-  float used[256];  // the fixtures have under 200 rows
+  float used[1600];  // the fixtures have under 1500 rows
   used[0] = 0;
   for (int i = 1; i < count; i++) {
     used[i] = used[i - 1] + (rows[i].t - rows[i - 1].t) / 60.0f * drawWeight(rows[i - 1]);
@@ -658,6 +660,9 @@ void test_replay_2026_12_07_follows_the_weighted_charge() {
   int shown[256];
   int emptyAt;
   int replayed = replay(DISCHARGE_2026_12_07, DISCHARGE_2026_12_07_COUNT, gauge, shown, &emptyAt);
+  // With detection on and its default settings: a one-minute reading is too far from the next
+  // to be a load switch, so the detector stays inert and the row is the one it always was.
+  TEST_ASSERT_EQUAL(188, emptyAt);
   TEST_ASSERT_EQUAL(replayed - 1, emptyAt);
   TEST_ASSERT_LESS_THAN(DISCHARGE_2026_12_07_COUNT, replayed);
   float ref[256];
@@ -746,7 +751,7 @@ void test_rates_are_reported_as_they_learn() {
     replayRow(gauge, wifi, saving, DISCHARGE_2026_12_08[i], wifiOn, savingOn);
   }
   TEST_ASSERT_GREATER_THAN(0, ratesCalls);
-  TEST_ASSERT_EQUAL(3, ratesCount);  // base, wifi, saving
+  TEST_ASSERT_EQUAL(4, ratesCount);  // base, wifi, saving, auto
   for (int i = 1; i < ratesCalls; i++) {
     TEST_ASSERT_GREATER_OR_EQUAL(10 * 60 * 1000, (int)(ratesAt[i] - ratesAt[i - 1]));
   }
@@ -759,6 +764,558 @@ void test_rates_are_reported_as_they_learn() {
   TEST_ASSERT_EQUAL_FLOAT(0.9f, restored.baseRate());
   TEST_ASSERT_EQUAL_FLOAT(0.35f, restored.loadRate(rwifi));
   TEST_ASSERT_EQUAL_FLOAT(-0.4f, restored.loadRate(rsaving));
+}
+
+// --- automatic load detection: a load the declared list does not cover ---
+
+// A curve of 20 mV per percent, so a 50 mV step is exactly 2.5 points and a 3 mV slide 0.15.
+static LipoGaugeCurve linearCurve() {
+  static const int16_t mv[] = {4000, 2000};
+  static const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve curve = {mv, pct, 2};
+  return curve;
+}
+
+// `count` readings at one voltage, five seconds apart; returns the next free time.
+static uint32_t feedMv(LipoGauge &gauge, uint32_t now, int mv, int count) {
+  for (int i = 0; i < count; i++) {
+    gauge.update(now, mv);
+    now += 5000;
+  }
+  return now;
+}
+
+// The size of a step is the mean of the jump reading and the one that confirms it against the
+// mean of the three before: 3800, 3800, 3800, 3800, then 3750, then 3740 is
+// (3750 + 3740) / 2 - 3800 = -55 mV, neither the jump alone (-50) nor the confirmation (-60).
+void test_auto_step_size_is_the_mean_of_the_jump_and_its_confirmation() {
+  LipoGauge gauge(linearCurve());
+  uint32_t t = feedMv(gauge, 0, 3800, 4);
+  gauge.update(t, 3750);
+  t += 5000;
+  gauge.update(t, 3740);
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(55, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(3795, gauge.correctedMv());  // 3740 + 55
+}
+
+// A return closes the open entry closest to its size, not the oldest: with 50 and 62 mV open,
+// a 60 mV rise is the 62 mV load coming off and the 50 mV one stays.
+void test_auto_closes_the_closest_open_load() {
+  LipoGauge gauge(linearCurve());
+  uint32_t t = feedMv(gauge, 0, 3800, 4);
+  gauge.update(t, 3750);  // a 50 mV load
+  t += 5000;
+  gauge.update(t, 3750);
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  t = feedMv(gauge, t, 3750, 3);
+  gauge.update(t, 3688);  // a second load, 62 mV more
+  t += 5000;
+  gauge.update(t, 3688);
+  TEST_ASSERT_EQUAL(112, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(2, gauge.autoOpenCount());
+  t = feedMv(gauge, t, 3688, 3);
+  gauge.update(t, 3748);  // the 62 mV load returns
+  t += 5000;
+  gauge.update(t, 3748);
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());  // the 62 closed, the 50 stayed
+  TEST_ASSERT_EQUAL(3798, gauge.correctedMv());  // 3748 + 50
+}
+
+// A 50 mV drop is one open entry of 50 mV, held until the voltage comes back five minutes
+// later. The step is only confirmed by the next reading: one reading of latency, not a step.
+void test_auto_detects_a_load_step_and_its_return() {
+  LipoGauge gauge(linearCurve());
+  uint32_t t = feedMv(gauge, 0, 3800, 5);
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+  gauge.update(t, 3750);
+  t += 5000;
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());  // not confirmed yet
+  gauge.update(t, 3750);
+  t += 5000;
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(3800, gauge.correctedMv());  // 3750 + 50
+  t = feedMv(gauge, t, 3750, 60);  // five minutes of the load on
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  gauge.update(t, 3800);
+  t += 5000;
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  gauge.update(t, 3800);
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(3800, gauge.correctedMv());
+}
+
+// A one-reading 110 mV spike, a steady 3 mV a reading slide and a 15 mV step are not loads.
+void test_auto_ignores_a_spike_a_slide_and_a_small_step() {
+  LipoGauge spike(linearCurve());
+  uint32_t t = feedMv(spike, 0, 3800, 5);
+  spike.update(t, 3690);
+  t += 5000;
+  spike.update(t, 3800);  // the spike is alone: the next reading does not hold it
+  t += 5000;
+  for (int i = 0; i < 5; i++) {
+    spike.update(t, 3800);
+    t += 5000;
+  }
+  TEST_ASSERT_EQUAL(0, spike.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, spike.autoOpenCount());
+
+  LipoGauge slide(linearCurve());
+  t = 0;
+  for (int i = 0; i < 120; i++) {  // ten minutes of the end collapse, 3 mV a reading
+    slide.update(t, 3800 - 3 * i);
+    t += 5000;
+  }
+  TEST_ASSERT_EQUAL(0, slide.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, slide.autoOpenCount());
+
+  LipoGauge small(linearCurve());
+  t = feedMv(small, 0, 3800, 5);
+  feedMv(small, t, 3785, 5);
+  TEST_ASSERT_EQUAL(0, small.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, small.autoOpenCount());
+}
+
+// The mean of the three readings before a step is what its size is measured against: with fewer
+// readings behind it, a change is not a step yet.
+void test_auto_needs_three_previous_readings() {
+  LipoGauge gauge(linearCurve());
+  gauge.update(0, 3800);
+  gauge.update(5000, 3750);  // a 50 mV drop with only one reading behind it
+  gauge.update(10000, 3750);
+  gauge.update(15000, 3750);
+  gauge.update(20000, 3750);
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+}
+
+// The app reads every 5 s; a gap over 15 s (a sleep, a pause) puts readings so far apart that
+// the cell's own fall between them looks like a step. A 20-minute gap followed by a 40 mV
+// recovery opens nothing, and a jump still pending when the gap starts is not confirmed after it.
+void test_auto_a_gap_over_15_seconds_opens_nothing() {
+  LipoGauge recovery(linearCurve());
+  uint32_t t = feedMv(recovery, 0, 3800, 5);
+  t += 20 * 60 * 1000;
+  recovery.update(t, 3820);  // the rested cell recovered 40 mV across the gap
+  t += 5000;
+  recovery.update(t, 3820);
+  TEST_ASSERT_EQUAL(0, recovery.autoOpenCount());
+  TEST_ASSERT_EQUAL(0, recovery.autoOffsetMv());
+
+  LipoGauge pending(linearCurve());
+  t = feedMv(pending, 0, 3800, 5);
+  pending.update(t, 3800 + 40);  // a 40 mV step begins...
+  t += 20 * 60 * 1000;
+  pending.update(t, 3800 + 40);  // ...but its confirmation is 20 minutes later
+  TEST_ASSERT_EQUAL(0, pending.autoOpenCount());
+  TEST_ASSERT_EQUAL(0, pending.autoOffsetMv());
+}
+
+// The threshold is the app's to set (20 mV by default); detection itself can be switched off.
+void test_auto_threshold_and_switch() {
+  LipoGauge high(linearCurve());
+  high.setAutoStepMv(60);
+  uint32_t t = feedMv(high, 0, 3800, 5);
+  high.update(t, 3750);
+  t += 5000;
+  high.update(t, 3750);
+  TEST_ASSERT_EQUAL(0, high.autoOpenCount());
+
+  LipoGauge atThreshold(linearCurve());
+  atThreshold.setAutoStepMv(50);  // a step of exactly the threshold is a step
+  t = feedMv(atThreshold, 0, 3800, 5);
+  atThreshold.update(t, 3750);
+  t += 5000;
+  atThreshold.update(t, 3750);
+  TEST_ASSERT_EQUAL(1, atThreshold.autoOpenCount());
+  TEST_ASSERT_EQUAL(50, atThreshold.autoOffsetMv());
+
+  LipoGauge off(linearCurve());
+  off.setAutoLoads(false);
+  t = feedMv(off, 0, 3800, 5);
+  off.update(t, 3750);
+  t += 5000;
+  off.update(t, 3750);
+  TEST_ASSERT_EQUAL(0, off.autoOpenCount());
+  TEST_ASSERT_EQUAL(0, off.autoOffsetMv());
+  TEST_ASSERT_EQUAL(3750, off.correctedMv());
+}
+
+// Empty is the cell's own voltage, with the declared loads added back but not a detected one:
+// a detected load drawing current while the cell reaches the 0 % point must not hide it.
+void test_auto_a_detected_load_cannot_hide_empty() {
+  LipoGauge gauge(linearCurve());  // 0 % is 2000 mV
+  uint32_t t = feedMv(gauge, 0, 2100, 5);
+  gauge.update(t, 2050);  // a 50 mV load
+  t += 5000;
+  gauge.update(t, 2050);  // confirmed: +50 open, the corrected voltage is 2100
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(2100, gauge.correctedMv());
+  // The cell slides to 1993 mV at 3 mV a reading; the offset holds, so the corrected voltage
+  // reads 50 mV above it the whole way. Three readings at or below 2000 are empty.
+  for (int k = 1; k <= 19; k++) {
+    gauge.update(t, 2050 - 3 * k);
+    t += 5000;
+  }
+  TEST_ASSERT_EQUAL(50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(2043, gauge.correctedMv());  // 1993 + 50, above the 0 % point
+  TEST_ASSERT_TRUE_MESSAGE(gauge.empty(), "the detected offset hid empty");
+}
+
+// The other way: an entry that gives voltage back (a screen dimming) must not fake empty while
+// the cell itself is still above the 0 % point.
+void test_auto_a_detected_load_cannot_fake_empty() {
+  LipoGauge gauge(linearCurve());  // 0 % is 2000 mV
+  uint32_t t = feedMv(gauge, 0, 2150, 5);
+  gauge.update(t, 2150 + 50);  // the screen dims: 50 mV back
+  t += 5000;
+  gauge.update(t, 2150 + 50);  // confirmed: -50 open, the corrected voltage is 2150
+  TEST_ASSERT_EQUAL(-50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(2150, gauge.correctedMv());
+  t = feedMv(gauge, t, 2150 + 50, 3);  // hold, so the slide below is no step either
+  // The cell slides to 2041 mV; the corrected voltage reaches 1991, below the 0 % point, but
+  // the cell has 41 mV left and empty is the cell's own voltage.
+  for (int k = 1; k <= 53; k++) {
+    gauge.update(t, 2150 + 50 - 3 * k);
+    t += 5000;
+  }
+  TEST_ASSERT_EQUAL(-50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(1991, gauge.correctedMv());  // below the 0 % point
+  TEST_ASSERT_FALSE_MESSAGE(gauge.empty(), "the detected offset faked empty");
+}
+
+// A detected load that stays on draws current: the raw voltage falls faster than the base rate
+// alone while the 50 mV entry is open. The detected-load rate learns positive, and minutesLeft()
+// counts it; the same readings with detection off leave the extra drain as a slower learned
+// base rate, so that estimate is longer.
+void test_auto_learns_the_detected_loads_drain() {
+  const int16_t mv[] = {4000, 2000};  // 20 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  LipoGauge detected(linear);
+  LipoGauge plain(linear);
+  plain.setAutoLoads(false);
+
+  // Both see 30 minutes at 1 mV a reading (0.6 %/min), then a 50 mV drop (the load), then
+  // 10 minutes at 3 mV a reading (0.6 %/min base + 1.2 from the load).
+  uint32_t t = 0;
+  int raw = 4000;
+  for (int k = 0; k < 360; k++) {
+    detected.update(t, raw);
+    plain.update(t, raw);
+    t += 5000;
+    raw -= 1;
+  }
+  raw -= 50;
+  for (int k = 0; k < 120; k++) {
+    detected.update(t, raw);
+    plain.update(t, raw);
+    t += 5000;
+    raw -= 3;
+  }
+  TEST_ASSERT_EQUAL(1, detected.autoOpenCount());
+  // The raw falls 1 mV a reading before the load and 3 after it, so the mean of the jump
+  // reading (3590) and its confirmation (3587) against the 3642 before it is 54 mV.
+  TEST_ASSERT_EQUAL(54, detected.autoOffsetMv());
+  TEST_ASSERT_TRUE_MESSAGE(detected.autoRate() > 0.0f, "the detected load's drain was not learned");
+  TEST_ASSERT_TRUE(detected.minutesLeft() > 0);
+  TEST_ASSERT_TRUE(plain.minutesLeft() > 0);
+  TEST_ASSERT_LESS_THAN(plain.minutesLeft(), detected.minutesLeft());
+}
+
+// The detected-load rate is for a load drawing current. An entry the other way (a screen
+// dimming gives voltage back) is not one: its slot stays out of the drain, so minutesLeft()
+// follows the base rate alone.
+void test_auto_rate_ignores_a_load_that_gives_voltage_back() {
+  const int16_t mv[] = {4000, 2000};  // 20 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  LipoGauge gauge(linear);
+  const float rates[] = {0.6f, 0.6f};  // base, detected: only the base applies to a rise
+  gauge.setRates(rates, 2);
+  uint32_t t = feedMv(gauge, 0, 3800, 5);
+  gauge.update(t, 3850);  // the screen dims: 50 mV back
+  t += 5000;
+  gauge.update(t, 3850);  // confirmed: -50 open, the corrected voltage is 3800
+  TEST_ASSERT_EQUAL(-50, gauge.autoOffsetMv());
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  t += 5000;
+  // 25 minutes of the base drain: 1 mV a reading is 0.6 %/min on this curve, from 3800 mV.
+  for (int k = 1; k <= 300; k++) {
+    gauge.update(t, 3850 - k);
+    t += 5000;
+  }
+  TEST_ASSERT_EQUAL_FLOAT(0.6f, gauge.autoRate());
+  // The corrected voltage is 3500 mV, 75 %, and at 0.6 %/min that is 125 minutes.
+  TEST_ASSERT_INT_WITHIN(5, 125, gauge.minutesLeft());
+}
+
+// The detector keeps 8 open loads and drops the oldest when a ninth arrives; USB, a fake
+// reading and a gap over an hour start it over with no open loads.
+void test_auto_restarts_and_drops_the_oldest() {
+  LipoGauge gauge(linearCurve());
+  uint32_t t = 0;
+  for (int k = 0; k < 9; k++) {
+    t = feedMv(gauge, t, 3800 - 50 * k, 5);
+    if (k > 0) TEST_ASSERT_EQUAL(k < 8 ? k : 8, gauge.autoOpenCount());
+  }
+  TEST_ASSERT_EQUAL(8, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(400, gauge.autoOffsetMv());  // nine 50 mV steps, the oldest dropped
+  gauge.update(t, 4800);  // USB
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());
+
+  t += 5000;
+  t = feedMv(gauge, t, 3700, 5);  // the first battery reading after USB starts the history
+  gauge.update(t, 3650);
+  t += 5000;
+  gauge.update(t, 3650);
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  gauge.setFake(3700);
+  gauge.update(t += 5000, 0);
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+  gauge.clearFake();
+  t += 5000;
+  gauge.update(t, 3650);  // the first real reading after the fake
+  gauge.update(t += 5000, 3650);
+  gauge.update(t += 5000, 3650);
+  gauge.update(t += 5000, 3650);
+  gauge.update(t += 5000, 3600);  // a 50 mV drop
+  gauge.update(t += 5000, 3600);
+  TEST_ASSERT_EQUAL(1, gauge.autoOpenCount());
+  t += 61 * 60 * 1000;
+  gauge.update(t, 3600);  // a gap over an hour
+  TEST_ASSERT_EQUAL(0, gauge.autoOpenCount());
+  TEST_ASSERT_EQUAL(0, gauge.autoOffsetMv());
+}
+
+// Replays the fine log with no declared loads and records, after every reading, the auto
+// correction and open entries.
+static void replayAutoOnly(const Sample *rows, int count, int *offset, int *open, int *shown) {
+  LipoGauge gauge;
+  for (int i = 0; i < count; i++) {
+    gauge.update(rows[i].t * 1000, rows[i].raw);
+    offset[i] = gauge.autoOffsetMv();
+    open[i] = gauge.autoOpenCount();
+    shown[i] = gauge.percent();
+  }
+}
+
+// The fine log has four wifi pulses: the voltage alone finds each on and off at its reading.
+// A single -110 mV spike is ignored, and the real 15 s dip at minute 111.1 opens and closes.
+void test_auto_finds_every_wifi_change_in_the_5s_fixture() {
+  const int count = DISCHARGE_2026_12_08_5S_COUNT;
+  int offset[DISCHARGE_2026_12_08_5S_COUNT];
+  int open[DISCHARGE_2026_12_08_5S_COUNT];
+  int shown[DISCHARGE_2026_12_08_5S_COUNT];
+  replayAutoOnly(DISCHARGE_2026_12_08_5S, count, offset, open, shown);
+
+  int ons = 0, offs = 0, matched = 0;
+  for (int c = 1; c < count; c++) {
+    if (DISCHARGE_2026_12_08_5S[c].wifi == DISCHARGE_2026_12_08_5S[c - 1].wifi) continue;
+    bool on = DISCHARGE_2026_12_08_5S[c].wifi;
+    if (on) ons++;
+    else offs++;
+    // The step is at reading c and confirmed at c + 1, so its offset shows from c + 1 on;
+    // the check allows it anywhere within two readings of the change.
+    bool found = false;
+    for (int i = c; i <= c + 3 && i < count && !found; i++) {
+      int delta = offset[i] - offset[i - 1];
+      found = delta != 0 && (delta > 0) == on;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(found, "a wifi change was not detected");
+    matched++;
+  }
+  TEST_ASSERT_EQUAL(4, ons);  // counted from the log
+  TEST_ASSERT_EQUAL(4, offs);
+  TEST_ASSERT_EQUAL(ons + offs, matched);
+
+  // The only detected steps away from a wifi change are the real dip's open and close.
+  int extras = 0;
+  for (int i = 1; i < count; i++) {
+    if (offset[i] == offset[i - 1]) continue;
+    int step = i - 1;
+    bool near = false;
+    for (int c = 1; c < count && !near; c++) {
+      if (DISCHARGE_2026_12_08_5S[c].wifi == DISCHARGE_2026_12_08_5S[c - 1].wifi) continue;
+      near = step >= c - 2 && step <= c + 2;
+    }
+    if (!near) extras++;
+  }
+  TEST_ASSERT_LESS_OR_EQUAL(2, extras);
+  TEST_ASSERT_EQUAL(0, open[count - 1]);
+  TEST_ASSERT_EQUAL(0, offset[count - 1]);
+}
+
+// Replays the fine log with the clip's declared wifi and saving loads (+50 / -22 mV, held fixed
+// so the replay measures the filter), detection on or off, and records the shown percentage.
+static void replayDeclaredLoads(const Sample *rows, int count, bool autoLoads, int *shown,
+                                int *offset, int *open) {
+  LipoGauge gauge;
+  int wifi = gauge.addLoad(50);
+  int saving = gauge.addLoad(-22);
+  gauge.setAutoLoads(autoLoads);
+  bool wifiOn = false, savingOn = false;
+  for (int i = 0; i < count; i++) {
+    uint32_t now = rows[i].t * 1000;
+    if ((bool)rows[i].wifi != wifiOn) {
+      wifiOn = rows[i].wifi;
+      gauge.setLoad(wifi, wifiOn, now);
+    }
+    if ((bool)rows[i].saving != savingOn) {
+      savingOn = rows[i].saving;
+      gauge.setLoad(saving, savingOn, now);
+    }
+    gauge.update(now, rows[i].raw);
+    gauge.setLoadStep(wifi, 50);
+    gauge.setLoadStep(saving, -22);
+    shown[i] = gauge.percent();
+    if (offset) offset[i] = gauge.autoOffsetMv();
+    if (open) open[i] = gauge.autoOpenCount();
+  }
+}
+
+// The fine log with neither declared nor detected loads: the ground the correction must beat.
+static void replayNoLoads(const Sample *rows, int count, int *shown) {
+  LipoGauge gauge;
+  gauge.setAutoLoads(false);
+  for (int i = 0; i < count; i++) {
+    gauge.update(rows[i].t * 1000, rows[i].raw);
+    shown[i] = gauge.percent();
+  }
+}
+
+// One sample a minute: the index of the first reading at or after each whole minute.
+static int minuteIndices(const Sample *rows, int count, int *out) {
+  int n = 0;
+  uint32_t next = 0;
+  for (int i = 0; i < count; i++) {
+    if (rows[i].t < next) continue;
+    out[n++] = i;
+    next = (rows[i].t / 60 + 1) * 60;
+  }
+  return n;
+}
+
+// Against the weighted reference the once-a-minute error of the auto correction must stand up
+// to the declared loads: half a point on the mean and one point on the worst minute.
+void test_auto_follows_the_weighted_charge_in_the_5s_fixture() {
+  const int count = DISCHARGE_2026_12_08_5S_COUNT;
+  float ref[DISCHARGE_2026_12_08_5S_COUNT];
+  referenceCharge(DISCHARGE_2026_12_08_5S, count, ref);
+
+  int autoShown[DISCHARGE_2026_12_08_5S_COUNT];
+  int autoOffset[DISCHARGE_2026_12_08_5S_COUNT];
+  int autoOpen[DISCHARGE_2026_12_08_5S_COUNT];
+  replayAutoOnly(DISCHARGE_2026_12_08_5S, count, autoOffset, autoOpen, autoShown);
+  int declaredShown[DISCHARGE_2026_12_08_5S_COUNT];
+  replayDeclaredLoads(DISCHARGE_2026_12_08_5S, count, false, declaredShown, nullptr, nullptr);
+  int noneShown[DISCHARGE_2026_12_08_5S_COUNT];
+  replayNoLoads(DISCHARGE_2026_12_08_5S, count, noneShown);
+
+  int idx[200];
+  int minutes = minuteIndices(DISCHARGE_2026_12_08_5S, count, idx);
+  TEST_ASSERT_GREATER_THAN(100, minutes);
+  int minuteAuto[200], minuteDeclared[200], minuteNone[200];
+  float minuteRef[200];
+  for (int k = 0; k < minutes; k++) {
+    minuteAuto[k] = autoShown[idx[k]];
+    minuteDeclared[k] = declaredShown[idx[k]];
+    minuteNone[k] = noneShown[idx[k]];
+    minuteRef[k] = ref[idx[k]];
+  }
+  ReplayStats autoStats = replayStats(minuteAuto, minutes, minuteRef);
+  ReplayStats declaredStats = replayStats(minuteDeclared, minutes, minuteRef);
+  ReplayStats noneStats = replayStats(minuteNone, minutes, minuteRef);
+  printf("5s accuracy: auto %.1f/%.1f declared %.1f/%.1f none %.1f/%.1f; jumps %d/%d/%d\n",
+         autoStats.mean, autoStats.worst, declaredStats.mean, declaredStats.worst, noneStats.mean,
+         noneStats.worst, autoStats.biggest, declaredStats.biggest, noneStats.biggest);
+
+  TEST_ASSERT_EQUAL(0, autoStats.rises);
+  TEST_ASSERT_EQUAL(0, declaredStats.rises);
+  // A detected step is measured against the readings before it and added back from the next
+  // one, so it does not start a settle window: the detected run holds the same one-point bound
+  // as the declared one, where the prototype that skipped a reading measured 3.
+  TEST_ASSERT_LESS_OR_EQUAL(2, autoStats.biggest);
+  TEST_ASSERT_LESS_OR_EQUAL(2, declaredStats.biggest);
+  TEST_ASSERT_TRUE_MESSAGE(autoStats.mean <= declaredStats.mean + 0.5f,
+                           "auto mean is over half a point worse than declared");
+  TEST_ASSERT_TRUE_MESSAGE(autoStats.worst <= declaredStats.worst + 1.0f,
+                           "auto max is over a point worse than declared");
+}
+
+// With the clip's declared loads on too, a step at a declared change is the declared load's and
+// must not also become an auto entry: the correction stays within 0.3 points of declared-only.
+void test_auto_and_declared_loads_coexist_in_the_5s_fixture() {
+  const int count = DISCHARGE_2026_12_08_5S_COUNT;
+  float ref[DISCHARGE_2026_12_08_5S_COUNT];
+  referenceCharge(DISCHARGE_2026_12_08_5S, count, ref);
+
+  int declaredShown[DISCHARGE_2026_12_08_5S_COUNT];
+  replayDeclaredLoads(DISCHARGE_2026_12_08_5S, count, false, declaredShown, nullptr, nullptr);
+  int bothShown[DISCHARGE_2026_12_08_5S_COUNT];
+  int bothOffset[DISCHARGE_2026_12_08_5S_COUNT];
+  int bothOpen[DISCHARGE_2026_12_08_5S_COUNT];
+  replayDeclaredLoads(DISCHARGE_2026_12_08_5S, count, true, bothShown, bothOffset, bothOpen);
+
+  for (int c = 1; c < count; c++) {
+    if (DISCHARGE_2026_12_08_5S[c].wifi == DISCHARGE_2026_12_08_5S[c - 1].wifi) continue;
+    for (int i = c - 2; i <= c + 2; i++) {
+      if (i < 0 || i >= count) continue;
+      TEST_ASSERT_EQUAL_MESSAGE(0, bothOpen[i], "an auto load was applied at a wifi change");
+      TEST_ASSERT_EQUAL_MESSAGE(0, bothOffset[i], "an auto offset was applied at a wifi change");
+    }
+  }
+  TEST_ASSERT_EQUAL(0, bothOpen[count - 1]);  // the saving change next to the dip covers it too
+  TEST_ASSERT_EQUAL(0, bothOffset[count - 1]);
+
+  int idx[200];
+  int minutes = minuteIndices(DISCHARGE_2026_12_08_5S, count, idx);
+  int minuteDeclared[200], minuteBoth[200];
+  float minuteRef[200];
+  for (int k = 0; k < minutes; k++) {
+    minuteDeclared[k] = declaredShown[idx[k]];
+    minuteBoth[k] = bothShown[idx[k]];
+    minuteRef[k] = ref[idx[k]];
+  }
+  ReplayStats declaredStats = replayStats(minuteDeclared, minutes, minuteRef);
+  ReplayStats bothStats = replayStats(minuteBoth, minutes, minuteRef);
+  printf("5s coexistence: declared %.1f/%.1f both %.1f/%.1f\n", declaredStats.mean,
+         declaredStats.worst, bothStats.mean, bothStats.worst);
+  TEST_ASSERT_TRUE_MESSAGE(fabsf(bothStats.mean - declaredStats.mean) <= 0.3f,
+                           "the auto correction moved the mean off the declared one");
+  TEST_ASSERT_TRUE_MESSAGE(fabsf(bothStats.worst - declaredStats.worst) <= 0.3f,
+                           "the auto correction moved the worst minute off the declared one");
+}
+
+// A clip that stored its rates before this version restores the old count: base and one per
+// load, with no auto slot. The report still carries the auto slot last.
+void test_auto_rates_restore_with_the_old_count() {
+  const int16_t mv[] = {4000, 3000};  // 10 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  ratesCalls = 0;
+  ratesCount = 0;
+  LipoGauge gauge(linear);
+  int wifi = gauge.addLoad(50);
+  int saving = gauge.addLoad(-22);
+  const float old[] = {0.9f, 0.35f, -0.4f};  // base, wifi, saving: no auto slot
+  gauge.setRates(old, 3);
+  TEST_ASSERT_EQUAL_FLOAT(0.9f, gauge.baseRate());
+  TEST_ASSERT_EQUAL_FLOAT(0.35f, gauge.loadRate(wifi));
+  TEST_ASSERT_EQUAL_FLOAT(-0.4f, gauge.loadRate(saving));
+
+  gauge.onRatesLearned(recordRates);
+  uint32_t t = 0;
+  gauge.update(t, 4000);
+  t += 10 * 60000;
+  gauge.update(t, 3850);  // 85 %, not the predicted 91: a rate moves and is reported
+  TEST_ASSERT_GREATER_THAN(0, ratesCalls);
+  TEST_ASSERT_EQUAL(4, ratesCount);  // base, wifi, saving, auto
 }
 
 // A 150 mV dip right after wifi comes on would read about 9 points lower; during the settle
@@ -975,6 +1532,72 @@ void test_curve_learning_has_all_eight_loads_on() {
   for (int i = 0; i <= 9; i++) {
     int moved = gauge.curveMv(i) - LIPO_DEFAULT_CURVE.mv[i];
     TEST_ASSERT_INT_WITHIN(2, 10, moved);
+  }
+}
+
+// Replays a full discharge on a 10 mV/% curve at 0.6 %/min, and 1.2 while the load draws (the
+// second rate slot on top). A load id makes the load declared and switches it at 30.5 and 90.5
+// battery minutes, off the minute marks so no session sample sits on a switch; -1 leaves it to
+// detection. The raw reading is 50 mV lower while it draws, and the last readings sit at the
+// 0 % point so empty ends the session.
+static void replayLoadSession(LipoGauge &gauge, int loadId) {
+  const float rates[] = {0.6f, 0.6f};  // base, then the load's or the detected loads' rate
+  gauge.setRates(rates, 2);
+  uint32_t t = 0;
+  gauge.update(t, 4800);  // USB
+  t += 60000;
+  gauge.update(t, 4000);  // the 100 % anchor
+  float used = 0;
+  bool on = false;
+  while (used < 100.0f) {
+    t += 5000;
+    uint32_t since = t - 60000;
+    bool drawing = since >= 1830000 && since < 5430000;
+    if (loadId >= 0 && drawing != on) {
+      on = drawing;
+      gauge.setLoad(loadId, on, t);
+    }
+    used += drawing ? 0.1f : 0.05f;
+    if (used > 100.0f) used = 100.0f;
+    int mv = 4000 - (int)(10.0f * used + 0.5f);  // 10 mV per percent
+    gauge.update(t, mv - (drawing ? 50 : 0));
+    if (loadId >= 0) gauge.setLoadStep(loadId, 50);
+  }
+  for (int i = 0; i < 3; i++) {
+    t += 5000;
+    gauge.update(t, 3000);
+  }
+}
+
+// A full discharge with a detected load drawing for an hour: the session records that the
+// detected rate applies to its samples, so it integrates the extra drain like a declared load
+// and measures the curve the battery actually followed. The same discharge with the load
+// declared is the control: only a detected rate left out of the session would tell them apart.
+void test_curve_learning_integrates_the_detected_loads_rate() {
+  const int16_t mv[] = {4000, 3500, 3000};
+  const uint8_t pct[] = {100, 50, 0};
+  const LipoGaugeCurve curve = {mv, pct, 3};
+
+  curveCalls = 0;
+  LipoGauge detected(curve);
+  detected.onCurveLearned(recordCurve);
+  replayLoadSession(detected, -1);
+  TEST_ASSERT_TRUE(detected.empty());
+  TEST_ASSERT_EQUAL(1, curveCalls);
+
+  curveCalls = 0;
+  LipoGauge declared(curve);
+  int load = declared.addLoad(50);
+  declared.onCurveLearned(recordCurve);
+  replayLoadSession(declared, load);
+  TEST_ASSERT_TRUE(declared.empty());
+  TEST_ASSERT_EQUAL(1, curveCalls);
+
+  // Both followed the battery's own curve and measured it back, alike to the millivolt.
+  for (int i = 0; i < 3; i++) {
+    TEST_ASSERT_INT_WITHIN(4, curve.mv[i], detected.curveMv(i));
+    TEST_ASSERT_INT_WITHIN(4, curve.mv[i], declared.curveMv(i));
+    TEST_ASSERT_INT_WITHIN(1, declared.curveMv(i), detected.curveMv(i));
   }
 }
 
@@ -1421,6 +2044,22 @@ int main() {
   RUN_TEST(test_replay_2026_12_08_follows_the_weighted_charge);
   RUN_TEST(test_minutes_left_at_60_minutes_matches_the_clip);
   RUN_TEST(test_rates_are_reported_as_they_learn);
+  RUN_TEST(test_auto_detects_a_load_step_and_its_return);
+  RUN_TEST(test_auto_step_size_is_the_mean_of_the_jump_and_its_confirmation);
+  RUN_TEST(test_auto_closes_the_closest_open_load);
+  RUN_TEST(test_auto_ignores_a_spike_a_slide_and_a_small_step);
+  RUN_TEST(test_auto_needs_three_previous_readings);
+  RUN_TEST(test_auto_a_gap_over_15_seconds_opens_nothing);
+  RUN_TEST(test_auto_threshold_and_switch);
+  RUN_TEST(test_auto_a_detected_load_cannot_hide_empty);
+  RUN_TEST(test_auto_a_detected_load_cannot_fake_empty);
+  RUN_TEST(test_auto_learns_the_detected_loads_drain);
+  RUN_TEST(test_auto_rate_ignores_a_load_that_gives_voltage_back);
+  RUN_TEST(test_auto_restarts_and_drops_the_oldest);
+  RUN_TEST(test_auto_finds_every_wifi_change_in_the_5s_fixture);
+  RUN_TEST(test_auto_follows_the_weighted_charge_in_the_5s_fixture);
+  RUN_TEST(test_auto_and_declared_loads_coexist_in_the_5s_fixture);
+  RUN_TEST(test_auto_rates_restore_with_the_old_count);
   RUN_TEST(test_settle_window_skips_a_150_mv_dip);
   RUN_TEST(test_gauge_usb_restarts_the_filter);
   RUN_TEST(test_session_does_not_start_below_full_mv);
@@ -1431,6 +2070,7 @@ int main() {
   RUN_TEST(test_session_decimation_keeps_the_curve_learning_exact);
   RUN_TEST(test_session_decimation_keeps_every_minute);
   RUN_TEST(test_curve_learning_has_all_eight_loads_on);
+  RUN_TEST(test_curve_learning_integrates_the_detected_loads_rate);
   RUN_TEST(test_curve_learning_moves_a_point_exactly_a_quarter);
   RUN_TEST(test_curve_learning_window_stops_at_two_points);
   RUN_TEST(test_curve_learning_converges_from_a_wrong_curve);

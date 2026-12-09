@@ -234,6 +234,33 @@ From a curve deliberately 60 mV too high, six full-discharge replays move the cu
 distance of 21.2 mV from the default and the weighted mean error from 8.63 to 3.00 points,
 against 2.63 with the default curve.
 
+### Another battery
+
+In replays of the logs stretched to another capacity, swapping the cell needs no reset or setting
+for the shown percentage, the low warning and empty. The shown percentage follows the voltage; the
+learned drain rates mostly drive `minutesLeft()`, and every power-on and unplug gives them back
+their starting uncertainty, so the first discharge re-learns them. The capacity tests replay the
+three logs stretched in time (5/3 for 150 to 250 mAh, 3/5 and 10x), from old-cell rates (the
+150 mAh clip's base rate of 0.77 %/min, with chosen non-default load rates, as the clip's were
+not recorded) and from a new gauge: the mean error stays within half a point of the same
+battery's, the two starts agree within 0.3 points, the low warning never fires above 15 % true
+charge, and empty fires at most 1.5 points of true charge earlier than on the same battery,
+counting the same battery's as at least 2 %. Over the first quarter of the charge `minutesLeft()`
+stays within 0.15 relative error of the same battery's at 5/3 and 10x, from both starts.
+
+`minutesLeft()` in the middle of the charge is not covered. Its relative error there, from the
+old rates and from a new gauge: on the 5 s log 0.56 and 0.47 at 5/3, 0.23 and 0.24 at 3/5, 0.20
+and 0.20 at 10x, against 0.31 on the same battery; on the other two logs at most 0.25. At 5/3 on
+the 5 s log the old rates add 0.10 over a new gauge, so there a swap is not as good as a new
+gauge. A one-off diagnosis outside the tests points at the library: the drain rates start
+learning again 60 s after a load change, while after saving mode turns on the voltage is still
+recovering for about ten minutes. How a real 250 mAh cell behaves stays open until a real
+discharge of it is added.
+
+Not covered: a stretched log is the same cell discharging slower. A bigger cell's smaller load steps
+(lower internal resistance) and its own curve shape are not modelled; the tests hold the steps and
+the curve at the 150 mAh values. Those stay open until a real discharge of the new cell is added.
+
 ## Limitations
 
 - One LiPo or Li-ion cell with a 4.2 V full charge. Not a pack, and not another chemistry.
@@ -250,6 +277,10 @@ against 2.63 with the default curve.
   steady rate. A load that switches off during a long pause stays open (its offset keeps
   reading high) until USB, a fake reading or a gap over an hour; or call `setAutoLoads(false)`
   and declare the loads.
+- The low warning fires after the true charge is under 15 % in every replay: at 12.8, 9.1 and
+  5.7 % left on the same battery, and at 12.8, 6.6 to 9.0 and 5.8 % on the logs stretched to
+  250 mAh. On the 08 log at 5/3 the old cell's rates make it fire 2.4 points later than a new
+  gauge. The reference is normalised to each log's end.
 
 ## Data
 
@@ -280,7 +311,7 @@ pio ci examples/CustomCurve/CustomCurve.ino --lib=. --board=esp32-s3-devkitc-1 \
     --project-option="platform=espressif32@6.9.0"
 ```
 
-The native suite is 74 tests: curve maths, load learning, automatic detection, the filter,
+The native suite is 80 tests: curve maths, load learning, automatic detection, the filter,
 persistence, the self-adjusting curve and the three discharge replays. The CI workflow runs
 them, compiles both examples, and runs `arduino-lint --library-manager submit --compliance
 strict`.

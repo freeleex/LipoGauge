@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 - 2026-12-09
+
+- Capacity-change replay tests: the three logs stretched to 5/3, 3/5 and 10 times their length, started from old-cell rates (the 150 mAh clip's base rate with chosen load rates, as the clip's were not recorded) and from a new gauge, against the weighted reference. In these stretched replays a battery of another capacity needs no reset of the learned drain rates for the shown percentage, the low warning and empty. `minutesLeft()` in the middle of the charge is not covered: on the 5 s log at 5/3 its relative error is 0.56 from the old rates and 0.47 from a new gauge, against 0.31 on the same battery, so there the old rates add 0.10. Recorded in the tests and README, not asserted. Load steps and the curve of a new cell stay open until a real discharge of it is added (recipe in the tests).
+- No change to the library code.
+
 ## 0.4.0 - 2026-12-09
 
 - Loads are detected automatically from the voltage: a step of at least 20 mV between readings at most 15 s apart is added back until it returns, and the detected loads get their own learned drain rate. Declaring a load is now an optional hint for a small or slow one.

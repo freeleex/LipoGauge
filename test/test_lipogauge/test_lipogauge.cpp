@@ -2002,6 +2002,620 @@ void test_invalid_curves_fall_back_to_the_default() {
   TEST_ASSERT_FALSE(kept.setCurveMv(okMv, 1));
 }
 
+// --- capacity change: the same discharge on a cell of another capacity ---
+//
+// The stretch model: a cell of num/den times the capacity at the same current discharges
+// num/den times slower, so the same voltage at the same fraction of its charge arrives
+// num/den times later: the log is stretched in time.
+//
+// Ground truth is the weighted time used (normal 1, saving 0.52, wifi 1.5, the drawWeight()
+// numbers from the replay.py fit), normalised to the log's end; it comes from the reading times
+// and the load states only and never reads the voltage, the curve or the gauge.
+//
+// The tests prove the old cell's learned drain RATES need no reset for the shown percentage, the
+// low warning, empty and minutes left over the first quarter: a run from the old cell's rates
+// (STALE_RATES below) and one from a new gauge stay within the bounds below at 5/3 (150 to
+// 250 mAh), 3/5 and 10x; minutes left over the first quarter at 5/3 and 10x only. The load steps
+// each log's replay declares (81 / -27 mV, and 50 / -22 mV on the 5 s log) and the curve stay the
+// 150 mAh values, and remain open until a real discharge of the new cell exists (recipe below).
+//
+// KNOWN, not asserted: minutes left over the middle of the charge on another capacity. On the
+// 5 s log at 5/3, minutesLeft() there is off by a relative 0.563 from the old cell's rates and
+// 0.467 from a new gauge, against 0.305 on the same battery. A one-off diagnosis outside this
+// suite (not printed here) points at the library: after a declared load change only the first
+// 60 s are skipped (LIPO_SETTLE_MS), but after saving turns on the voltage stays flat for about
+// 10 minutes, and measure() learns that into the saving rate (-0.20 to -0.45). The drain then
+// sums to about 0.06 %/min against a true 0.27, and minutes left runs up to 6.6 times too long
+// after saving turns on. The same battery's 0.305 falls to 0.096 with the rate learning frozen.
+// In the same diagnosis, keeping that dip at its real-time length instead of stretching it does
+// not remove it, and counting the readings where minutesLeft() returns -1 as error 1.0 (leftMid
+// leaves them out) puts each stretch of the 5 s log at 0.31 to 0.34. Whether a real 250 mAh cell
+// shows it is open: the same log stretched 3/5 and 10x is at 0.228 and 0.195, under the same
+// battery's 0.305. Here the old rates add 0.096 over a new gauge, so for this number a swap is
+// not as good as a new gauge. The run prints leftMid for every stretch and both starts; no
+// bound is asserted on it.
+//
+// KNOWN, not asserted: on 08 at 5/3 the low warning fires 2.4 points of true charge later from
+// the old cell's rates than from a new gauge (6.6 vs 9.0 % left). Both are under the 15 % that
+// is asserted.
+
+// How much one minute draws: normal 1, saving 0.52 and wifi 1.5 times, the numbers drawWeight()
+// uses (the replay.py capacity fit).
+static float weight(uint8_t saving, uint8_t wifi) {
+  return (saving ? 0.52f : 1.0f) * (wifi ? 1.5f : 1.0f);
+}
+
+// The old 150 mAh cell's learned state: base 0.77 %/min is the clip's value read over serial on
+// the 150 mAh cell; wifi, saving and auto are non-default values chosen so every slot starts
+// away from a new gauge (the clip's own values were not recorded).
+static const float STALE_RATES[] = {0.77f, 0.53f, -0.20f, 0.23f};
+
+// The state a gauge starts a run with. rates nullptr is a fresh gauge; curveMv nullptr keeps the
+// library's default curve. holdSteps puts the clip's steps back after every reading (as the
+// replay tests do); false lets the gauge learn them from the log as the clip did. autoLoads is
+// the automatic load detection. asLogged feeds the rows exactly as logged (t = row t, no
+// resampling), which has no stretch and so needs num == den.
+struct CapacityStart {
+  const float *rates;
+  int rateCount;
+  const int16_t *curveMv;
+  int curveCount;
+  int wifiStepMv;
+  int savingRiseMv;
+  bool holdSteps;
+  bool autoLoads;
+  bool asLogged;
+};
+
+// Walks a log stretched in time by scale, reading it every 5 s like the clip without storing
+// the readings: only the current row and time are kept.
+struct StretchReader {
+  const Sample *rows;
+  int count;
+  double scale;
+  int k;      // the last row at or before t
+  double t;   // the reading time, seconds
+  bool done;  // the end has been read
+};
+
+// One generated reading: its time and the load state and voltage there.
+struct StretchedReading {
+  double t;
+  Sample row;
+};
+
+static void stretchStart(StretchReader &reader, const Sample *rows, int count, double scale) {
+  // The grid starts at 0, so a later first row would be extrapolated back.
+  TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rows[0].t, "stretched log must start at t = 0");
+  reader.rows = rows;
+  reader.count = count;
+  reader.scale = scale;
+  reader.k = 0;
+  reader.t = 0.0;
+  reader.done = false;
+}
+
+// The library's auto-detection threshold: a jump this large is a load switching, not the cell
+// draining. A real step in the log stays a step when stretched; only a smaller change ramps.
+static const int STRETCH_STEP_MV = 20;
+
+// The row at or before t sets the load; between two rows of the same load state whose voltage
+// did not jump, the voltage is interpolated, so a load edge stays a step and the cell's drift
+// still ramps. The 5 s grid rarely lands on the log's end, so the reading after the last grid
+// point is the end itself, at exactly the stretched time: the whole discharge is replayed.
+static bool stretchNext(StretchReader &reader, StretchedReading &reading) {
+  if (reader.done) return false;
+  double end = reader.rows[reader.count - 1].t * reader.scale;
+  if (reader.t > end + 1e-6) reader.t = end;
+  // A row time is not exact in double (60 * 5/3 is 100.00000000000001): treat a row within a
+  // microsecond of the reading as reached.
+  while (reader.k + 1 < reader.count &&
+         reader.rows[reader.k + 1].t * reader.scale <= reader.t + 1e-6) {
+    reader.k++;
+  }
+  const Sample &row = reader.rows[reader.k];
+  reading.t = reader.t;
+  reading.row.saving = row.saving;
+  reading.row.wifi = row.wifi;
+  reading.row.raw = row.raw;
+  if (reader.k + 1 < reader.count) {
+    const Sample &nextRow = reader.rows[reader.k + 1];
+    if (nextRow.saving == row.saving && nextRow.wifi == row.wifi &&
+        abs(nextRow.raw - row.raw) < STRETCH_STEP_MV) {
+      double t0 = row.t * reader.scale;
+      double t1 = nextRow.t * reader.scale;
+      double f = (reader.t - t0) / (t1 - t0);
+      reading.row.raw = (int16_t)lround(row.raw + f * (nextRow.raw - row.raw));
+    }
+  }
+  reader.done = reader.t >= end - 1e-6;
+  reader.t += 5.0;
+  return true;
+}
+
+// What a replay reads: the stretched 5 s grid, or the rows exactly as a real log recorded them
+// (whose spacing can vary by a second), which is the 1/1 case.
+struct ReadingCursor {
+  StretchReader reader;
+  const Sample *rows;
+  int count;
+  int i;
+  bool asLogged;
+};
+
+static void cursorStart(ReadingCursor &cursor, const Sample *rows, int count, double scale,
+                        bool asLogged) {
+  stretchStart(cursor.reader, rows, count, scale);
+  cursor.rows = rows;
+  cursor.count = count;
+  cursor.i = 0;
+  cursor.asLogged = asLogged;
+}
+
+static bool cursorNext(ReadingCursor &cursor, StretchedReading &reading) {
+  if (!cursor.asLogged) return stretchNext(cursor.reader, reading);
+  if (cursor.i >= cursor.count) return false;
+  reading.t = cursor.rows[cursor.i].t;
+  reading.row = cursor.rows[cursor.i];
+  cursor.i++;
+  return true;
+}
+
+// The 5 s grid stops up to 4 s short of the log's end (08_5s at 1/1 ends at 7429 s and the grid
+// at 7425): the reader owes a final reading on the last row at exactly the stretched end.
+static void checkStretchReaderEndsOnTheLastRow(const char *log, const Sample *rows, int count) {
+  const struct {
+    const char *name;
+    int num, den;
+  } factors[] = {{"1/1", 1, 1}, {"5/3", 5, 3}, {"3/5", 3, 5}, {"10/1", 10, 1}};
+  char msg[200];
+  for (int f = 0; f < 4; f++) {
+    double scale = (double)factors[f].num / (double)factors[f].den;
+    StretchReader reader;
+    StretchedReading reading, last = {};
+    int emitted = 0;
+    stretchStart(reader, rows, count, scale);
+    while (stretchNext(reader, reading)) {
+      last = reading;
+      emitted++;
+    }
+    snprintf(msg, sizeof msg, "%s %s: no reading", log, factors[f].name);
+    TEST_ASSERT_GREATER_THAN_MESSAGE(0, emitted, msg);
+    const Sample &endRow = rows[count - 1];
+    double end = endRow.t * scale;
+    snprintf(msg, sizeof msg, "%s %s: last t %.6f, log end %.6f", log, factors[f].name, last.t, end);
+    TEST_ASSERT_TRUE_MESSAGE(fabs(last.t - end) <= 1e-6, msg);
+    snprintf(msg, sizeof msg, "%s %s: last reading is not the last row", log, factors[f].name);
+    TEST_ASSERT_EQUAL_MESSAGE(endRow.raw, last.row.raw, msg);
+    TEST_ASSERT_EQUAL_MESSAGE(endRow.saving, last.row.saving, msg);
+    TEST_ASSERT_EQUAL_MESSAGE(endRow.wifi, last.row.wifi, msg);
+  }
+}
+
+void test_stretch_reader_ends_on_the_last_row() {
+  checkStretchReaderEndsOnTheLastRow("07", DISCHARGE_2026_12_07, DISCHARGE_2026_12_07_COUNT);
+  checkStretchReaderEndsOnTheLastRow("08", DISCHARGE_2026_12_08, DISCHARGE_2026_12_08_COUNT);
+  checkStretchReaderEndsOnTheLastRow("08_5s", DISCHARGE_2026_12_08_5S,
+                                     DISCHARGE_2026_12_08_5S_COUNT);
+}
+
+// A load switching in the log is a 20 mV jump or more, the library's detection threshold: the
+// stretch keeps it a step, not a ramp no real cell has. A 5 mV change is the cell drifting and
+// ramps.
+void test_stretch_reader_keeps_a_big_jump_a_step() {
+  const Sample rows[] = {{0, 3800, 0, 0}, {60, 3750, 0, 0}, {120, 3745, 0, 0}};
+  StretchReader reader;
+  StretchedReading reading;
+  stretchStart(reader, rows, 3, 1.0);
+  int emitted = 0;
+  while (stretchNext(reader, reading)) {
+    emitted++;
+    if (reading.t > 0 && reading.t < 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3800, reading.row.raw, "a 50 mV step was ramped");
+    }
+    if (reading.t == 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3750, reading.row.raw, "the step's own row changed");
+    }
+    if (reading.t > 60 && reading.t < 120) {
+      TEST_ASSERT_TRUE_MESSAGE(reading.row.raw <= 3750 && reading.row.raw >= 3745,
+                               "the 5 mV change left the two rows' range");
+    }
+    if (reading.t == 90) {
+      // Halfway in time is halfway in voltage: 3747.5 rounds to 3748.
+      TEST_ASSERT_EQUAL_MESSAGE(3748, reading.row.raw, "the small change was not interpolated");
+    }
+    if (reading.t == 120) {
+      TEST_ASSERT_EQUAL_MESSAGE(3745, reading.row.raw, "the end row changed");
+    }
+  }
+  TEST_ASSERT_EQUAL(25, emitted);  // 0..120 s every 5 s, the end on the row
+
+  // 19 mV is under the threshold and ramps. Halfway in time is halfway in voltage, 3800 +
+  // 0.5 * -19 = 3790.5, and stretchNext converts with lround (nearest), so 3791.
+  const Sample ramp19[] = {{0, 3800, 0, 0}, {60, 3781, 0, 0}};
+  stretchStart(reader, ramp19, 2, 1.0);
+  emitted = 0;
+  while (stretchNext(reader, reading)) {
+    emitted++;
+    if (reading.t > 0 && reading.t < 60) {
+      TEST_ASSERT_TRUE_MESSAGE(reading.row.raw >= 3781 && reading.row.raw <= 3800,
+                               "the 19 mV change left the two rows' range");
+    }
+    if (reading.t == 30) {
+      TEST_ASSERT_EQUAL_MESSAGE(3791, reading.row.raw, "the 19 mV change was not interpolated");
+    }
+    if (reading.t == 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3781, reading.row.raw, "the ramp's end row changed");
+    }
+  }
+  TEST_ASSERT_EQUAL(13, emitted);  // 0..60 s every 5 s
+
+  // Exactly 20 mV is the threshold: held as a step, not ramped.
+  const Sample step20[] = {{0, 3800, 0, 0}, {60, 3780, 0, 0}};
+  stretchStart(reader, step20, 2, 1.0);
+  while (stretchNext(reader, reading)) {
+    if (reading.t > 0 && reading.t < 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3800, reading.row.raw, "a 20 mV step was ramped");
+    }
+    if (reading.t == 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3780, reading.row.raw, "the step's own row changed");
+    }
+  }
+
+  // A load edge is a step however small: 15 mV of saving turn-on held until its row, then the
+  // edge row and its flag.
+  const Sample savingEdge[] = {{0, 3800, 0, 0}, {60, 3785, 1, 0}};
+  stretchStart(reader, savingEdge, 2, 1.0);
+  while (stretchNext(reader, reading)) {
+    if (reading.t > 0 && reading.t < 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3800, reading.row.raw, "a saving edge was ramped");
+      TEST_ASSERT_EQUAL_MESSAGE(0, reading.row.saving, "saving turned on before its row");
+    }
+    if (reading.t == 60) {
+      TEST_ASSERT_EQUAL_MESSAGE(3785, reading.row.raw, "the saving edge's own row changed");
+      TEST_ASSERT_EQUAL_MESSAGE(1, reading.row.saving, "the saving flag is not the edge's");
+    }
+  }
+}
+
+// What one replay shows against the truth. lowTruth and emptyTruth are -1 when that never
+// happened; leftEarly and leftMid are the mean relative minutes-left error over the readings in
+// the top and middle quarters, with the counts that gave them. autoOpen and autoOffsetMv are
+// the detected loads still open after the last reading and the mV they added back then.
+struct CapacityRun {
+  float mean, early;
+  int rises;
+  float lowTruth, emptyTruth;
+  float leftEarly;
+  int leftEarlyCount;
+  float leftMid;
+  int leftMidCount;
+  int autoOpen;
+  int autoOffsetMv;
+};
+
+// Replays the log as a cell of num/den times the capacity through a new gauge, starting from
+// start. A 1/1 run reads a 5 s log on its own grid, or as it was recorded when asLogged.
+static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
+                               const CapacityStart &start) {
+  // A 1-row log has no discharge to replay: the truth would divide by zero and give a NaN mean.
+  TEST_ASSERT_MESSAGE(count >= 2, "a capacity run needs at least two rows");
+  // A log replayed as recorded has no grid to resample: only its own rate is meaningful.
+  if (start.asLogged) TEST_ASSERT_EQUAL_MESSAGE(num, den, "asLogged needs a 1/1 stretch");
+  double scale = (double)num / (double)den;
+  // First pass: the whole stretched discharge, to normalise the truth to its end.
+  double usedEnd = 0;
+  ReadingCursor cursor;
+  StretchedReading reading, prev;
+  bool havePrev = false;
+  cursorStart(cursor, rows, count, scale, start.asLogged);
+  while (cursorNext(cursor, reading)) {
+    if (havePrev)
+      usedEnd += (reading.t - prev.t) / 60.0 * weight(prev.row.saving, prev.row.wifi);
+    prev = reading;
+    havePrev = true;
+  }
+
+  // Second pass: the same readings through the gauge, against the truth at each one.
+  LipoGauge gauge;
+  gauge.setAutoLoads(start.autoLoads);
+  int wifi = gauge.addLoad(start.wifiStepMv);
+  int saving = gauge.addLoad(-start.savingRiseMv);
+  if (start.rates) {
+    gauge.setRates(start.rates, start.rateCount);
+    // The start must be in the gauge's filter, not merely accepted: setRates writes x_[1 + i],
+    // the base, the run's two loads (wifi then saving) and then the auto load.
+    const char *slots[] = {"base", "wifi", "saving", "auto"};
+    char msg[200];
+    for (int i = 0; i < start.rateCount && i < 4; i++) {
+      float got = i == 0 ? gauge.baseRate() : (i == 3 ? gauge.autoRate() : gauge.loadRate(i - 1));
+      snprintf(msg, sizeof msg, "start rate slot %s: %.3f, start has %.3f", slots[i], got,
+               start.rates[i]);
+      TEST_ASSERT_EQUAL_FLOAT_MESSAGE(start.rates[i], got, msg);
+    }
+  }
+  if (start.curveMv) {
+    // The state a real clip prints: a curve this gauge cannot take makes the run meaningless.
+    TEST_ASSERT_TRUE_MESSAGE(gauge.setCurveMv(start.curveMv, start.curveCount),
+                             "the start curve was refused");
+  }
+  bool wifiOn = false, savingOn = false;
+  double used = 0;
+  float errorSum = 0, earlySum = 0;
+  int readings = 0, earlyCount = 0, rises = 0, prevPercent = -1;
+  float leftEarlySum = 0, leftMidSum = 0;
+  int leftEarlyCount = 0, leftMidCount = 0;
+  CapacityRun run = {};
+  run.lowTruth = -1;
+  run.emptyTruth = -1;
+  havePrev = false;
+  cursorStart(cursor, rows, count, scale, start.asLogged);
+  while (cursorNext(cursor, reading)) {
+    if (havePrev) used += (reading.t - prev.t) / 60.0 * weight(prev.row.saving, prev.row.wifi);
+    float truth = (float)(100.0 * (1.0 - used / usedEnd));
+    uint32_t now = (uint32_t)(reading.t * 1000.0 + 0.5);
+    if ((bool)reading.row.wifi != wifiOn) {
+      wifiOn = reading.row.wifi;
+      gauge.setLoad(wifi, wifiOn, now);
+    }
+    if ((bool)reading.row.saving != savingOn) {
+      savingOn = reading.row.saving;
+      gauge.setLoad(saving, savingOn, now);
+    }
+    gauge.update(now, reading.row.raw);
+    if (start.holdSteps) {
+      gauge.setLoadStep(wifi, start.wifiStepMv);
+      gauge.setLoadStep(saving, -start.savingRiseMv);
+    }
+
+    int percent = gauge.percent();
+    float error = fabsf(percent - truth);
+    errorSum += error;
+    if (truth >= 75.0f) {
+      earlySum += error;
+      earlyCount++;
+    }
+    if (prevPercent >= 0 && percent > prevPercent) rises++;
+    prevPercent = percent;
+    if (run.lowTruth < 0 && gauge.low()) run.lowTruth = truth;
+    // Minutes left against the minutes the charge left really lasts at the load drawing now.
+    int ml = gauge.minutesLeft();
+    float trueLeft = (float)((usedEnd - used) / weight(reading.row.saving, reading.row.wifi));
+    if (ml != -1 && trueLeft > 0) {
+      float leftError = fabsf(ml - trueLeft) / trueLeft;
+      if (truth >= 75.0f) {
+        leftEarlySum += leftError;
+        leftEarlyCount++;
+      } else if (truth >= 25.0f) {
+        leftMidSum += leftError;
+        leftMidCount++;
+      }
+    }
+    readings++;
+    prev = reading;
+    havePrev = true;
+    if (gauge.empty()) {
+      run.emptyTruth = truth;
+      break;
+    }
+  }
+  run.mean = readings ? errorSum / readings : 0;
+  run.early = earlyCount ? earlySum / earlyCount : 0;
+  run.rises = rises;
+  run.leftEarly = leftEarlyCount ? leftEarlySum / leftEarlyCount : 0;
+  run.leftEarlyCount = leftEarlyCount;
+  run.leftMid = leftMidCount ? leftMidSum / leftMidCount : 0;
+  run.leftMidCount = leftMidCount;
+  run.autoOpen = gauge.autoOpenCount();
+  run.autoOffsetMv = gauge.autoOffsetMv();
+  return run;
+}
+
+// A failed bound names the log, the stretch, the start and the metric with both numbers, so a
+// report reads on its own.
+static void capacityMessage(char *out, size_t size, const char *log, const char *factor,
+                            const char *start, const char *metric, float value, float bound) {
+  snprintf(out, size, "%s %s %s: %s %.3f, bound %.3f", log, factor, start, metric, value, bound);
+}
+
+// One log: B is the same battery at 1/1 from the old cell's rates; at each stretch, S starts
+// from those same rates and N from a new gauge. ceiling is B's regression ceiling,
+// emptyMustFire says whether this log reaches empty at all, and wifiStepMv / savingRiseMv are
+// the steps this log's own replay declares.
+static void checkCapacityChange(const char *log, const Sample *rows, int count, int wifiStepMv,
+                                int savingRiseMv, float ceiling, bool emptyMustFire) {
+  // Detection is off: stretching also stretches the device's own short dips and their distance
+  // to the declared edges, which makes phantom detected loads that a real bigger battery would
+  // not see. These tests isolate the learned rates.
+  const CapacityStart stale = {STALE_RATES, 4, nullptr, 0, wifiStepMv, savingRiseMv,
+                               true, false, false};
+  const CapacityStart fresh = {nullptr, 0, nullptr, 0, wifiStepMv, savingRiseMv,
+                               true, false, false};
+  // 3/5 has no minutes left over the first quarter: that quarter is under 20 battery minutes on
+  // every log, and minutesLeft() returns -1 before 20 min (FILTER_LEFT_MIN), so it is not required.
+  const struct {
+    const char *name;
+    int num, den;
+    bool leftEarlyRequired;
+  } factors[] = {{"5/3", 5, 3, true}, {"3/5", 3, 5, false}, {"10/1", 10, 1, true}};
+  char msg[200];
+
+  CapacityRun b = runCapacity(rows, count, 1, 1, stale);
+  // Regression ceiling on the same-battery error, above today's value.
+  capacityMessage(msg, sizeof msg, log, "1/1", "stale", "mean", b.mean, ceiling);
+  TEST_ASSERT_TRUE_MESSAGE(b.mean <= ceiling, msg);
+  // The library promises the shown percent never rises on battery.
+  capacityMessage(msg, sizeof msg, log, "1/1", "stale", "rises", (float)b.rises, 0.0f);
+  TEST_ASSERT_EQUAL_MESSAGE(0, b.rises, msg);
+  // Low must fire, and never before the true charge is under 15 %.
+  capacityMessage(msg, sizeof msg, log, "1/1", "stale", "lowTruth", b.lowTruth, 15.0f);
+  TEST_ASSERT_TRUE_MESSAGE(b.lowTruth != -1 && b.lowTruth <= 15.0f, msg);
+  snprintf(msg, sizeof msg, "%s 1/1 stale: lowTruth %.2f, emptyTruth %.2f", log, b.lowTruth,
+           b.emptyTruth);
+  TEST_MESSAGE(msg);
+  // 07 and 08_5s run to empty: the same battery must reach it from the old cell's rates too.
+  if (emptyMustFire) {
+    snprintf(msg, sizeof msg, "%s 1/1 stale: emptyTruth %.3f, must not be -1", log, b.emptyTruth);
+    TEST_ASSERT_TRUE_MESSAGE(b.emptyTruth != -1, msg);
+  }
+
+  // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
+  // the log end.
+  float emptyBound = (b.emptyTruth > 2.0f ? b.emptyTruth : 2.0f) + 1.5f;
+
+  for (int f = 0; f < 3; f++) {
+    const char *factor = factors[f].name;
+    CapacityRun s = runCapacity(rows, count, factors[f].num, factors[f].den, stale);
+    CapacityRun n = runCapacity(rows, count, factors[f].num, factors[f].den, fresh);
+
+    // The library promises the shown percent never rises on battery.
+    capacityMessage(msg, sizeof msg, log, factor, "stale", "rises", (float)s.rises, 0.0f);
+    TEST_ASSERT_EQUAL_MESSAGE(0, s.rises, msg);
+    capacityMessage(msg, sizeof msg, log, factor, "fresh", "rises", (float)n.rises, 0.0f);
+    TEST_ASSERT_EQUAL_MESSAGE(0, n.rises, msg);
+
+    // Half a display step: the page shows whole percent, so below that the owner cannot tell a
+    // new battery from the old one.
+    float meanBound = b.mean + 0.5f;
+    capacityMessage(msg, sizeof msg, log, factor, "stale", "mean", s.mean, meanBound);
+    TEST_ASSERT_TRUE_MESSAGE(s.mean <= meanBound, msg);
+    capacityMessage(msg, sizeof msg, log, factor, "fresh", "mean", n.mean, meanBound);
+    TEST_ASSERT_TRUE_MESSAGE(n.mean <= meanBound, msg);
+
+    // One display step over the first quarter of the charge, where a stale start would show;
+    // fewer readings there, so one step rather than half.
+    float earlyBound = b.early + 1.0f;
+    capacityMessage(msg, sizeof msg, log, factor, "stale", "early", s.early, earlyBound);
+    TEST_ASSERT_TRUE_MESSAGE(s.early <= earlyBound, msg);
+    capacityMessage(msg, sizeof msg, log, factor, "fresh", "early", n.early, earlyBound);
+    TEST_ASSERT_TRUE_MESSAGE(n.early <= earlyBound, msg);
+
+    if (factors[f].leftEarlyRequired) {
+      capacityMessage(msg, sizeof msg, log, "1/1", "stale", "leftEarlyCount",
+                      (float)b.leftEarlyCount, 0.0f);
+      TEST_ASSERT_GREATER_THAN_MESSAGE(0, b.leftEarlyCount, msg);
+      capacityMessage(msg, sizeof msg, log, factor, "stale", "leftEarlyCount",
+                      (float)s.leftEarlyCount, 0.0f);
+      TEST_ASSERT_GREATER_THAN_MESSAGE(0, s.leftEarlyCount, msg);
+      capacityMessage(msg, sizeof msg, log, factor, "fresh", "leftEarlyCount",
+                      (float)n.leftEarlyCount, 0.0f);
+      TEST_ASSERT_GREATER_THAN_MESSAGE(0, n.leftEarlyCount, msg);
+    }
+    // Minutes left is what the learned rates drive; 0.15 relative extra error (about 25 min on
+    // a 3 h estimate) is the most an owner can tolerate before a charge-now-or-later decision.
+    if (s.leftEarlyCount > 0 && b.leftEarlyCount > 0) {
+      float leftBound = b.leftEarly + 0.15f;
+      capacityMessage(msg, sizeof msg, log, factor, "stale", "leftEarly", s.leftEarly, leftBound);
+      TEST_ASSERT_TRUE_MESSAGE(s.leftEarly <= leftBound, msg);
+    }
+    if (n.leftEarlyCount > 0 && b.leftEarlyCount > 0) {
+      float leftBound = b.leftEarly + 0.15f;
+      capacityMessage(msg, sizeof msg, log, factor, "fresh", "leftEarly", n.leftEarly, leftBound);
+      TEST_ASSERT_TRUE_MESSAGE(n.leftEarly <= leftBound, msg);
+    }
+
+    // Known, not asserted: minutes left over the middle of the charge (see KNOWN above).
+    snprintf(msg, sizeof msg, "%s %s stale: leftMid %.3f (n %d), same battery %.3f", log, factor,
+             s.leftMid, s.leftMidCount, b.leftMid);
+    TEST_MESSAGE(msg);
+    snprintf(msg, sizeof msg, "%s %s fresh: leftMid %.3f (n %d), same battery %.3f", log, factor,
+             n.leftMid, n.leftMidCount, b.leftMid);
+    TEST_MESSAGE(msg);
+
+    // Low must fire, and never before the true charge is under 15 %.
+    capacityMessage(msg, sizeof msg, log, factor, "stale", "lowTruth", s.lowTruth, 15.0f);
+    TEST_ASSERT_TRUE_MESSAGE(s.lowTruth != -1 && s.lowTruth <= 15.0f, msg);
+    capacityMessage(msg, sizeof msg, log, factor, "fresh", "lowTruth", n.lowTruth, 15.0f);
+    TEST_ASSERT_TRUE_MESSAGE(n.lowTruth != -1 && n.lowTruth <= 15.0f, msg);
+    snprintf(msg, sizeof msg, "%s %s stale: lowTruth %.2f, emptyTruth %.2f", log, factor,
+             s.lowTruth, s.emptyTruth);
+    TEST_MESSAGE(msg);
+    snprintf(msg, sizeof msg, "%s %s fresh: lowTruth %.2f, emptyTruth %.2f", log, factor,
+             n.lowTruth, n.emptyTruth);
+    TEST_MESSAGE(msg);
+
+    // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
+    // the log end. 07 and 08_5s run to empty, so there it must fire.
+    capacityMessage(msg, sizeof msg, log, factor, "stale", "emptyTruth", s.emptyTruth, emptyBound);
+    TEST_ASSERT_TRUE_MESSAGE(emptyMustFire
+                                 ? (s.emptyTruth != -1 && s.emptyTruth <= emptyBound)
+                                 : (s.emptyTruth == -1 || s.emptyTruth <= emptyBound),
+                             msg);
+    capacityMessage(msg, sizeof msg, log, factor, "fresh", "emptyTruth", n.emptyTruth, emptyBound);
+    TEST_ASSERT_TRUE_MESSAGE(emptyMustFire
+                                 ? (n.emptyTruth != -1 && n.emptyTruth <= emptyBound)
+                                 : (n.emptyTruth == -1 || n.emptyTruth <= emptyBound),
+                             msg);
+
+    // Where the old battery's rates start makes no difference the owner can see: well under one
+    // display step for the mean and the early mean, 5 % of minutes left.
+    float meanGap = fabsf(s.mean - n.mean);
+    capacityMessage(msg, sizeof msg, log, factor, "stale-fresh", "mean gap", meanGap, 0.3f);
+    TEST_ASSERT_TRUE_MESSAGE(meanGap <= 0.3f, msg);
+    float earlyGap = fabsf(s.early - n.early);
+    capacityMessage(msg, sizeof msg, log, factor, "stale-fresh", "early gap", earlyGap, 0.5f);
+    TEST_ASSERT_TRUE_MESSAGE(earlyGap <= 0.5f, msg);
+    if (s.leftEarlyCount > 0 && n.leftEarlyCount > 0) {
+      float leftGap = fabsf(s.leftEarly - n.leftEarly);
+      capacityMessage(msg, sizeof msg, log, factor, "stale-fresh", "leftEarly gap", leftGap,
+                      0.05f);
+      TEST_ASSERT_TRUE_MESSAGE(leftGap <= 0.05f, msg);
+    }
+  }
+}
+
+void test_capacity_change_07() {
+  checkCapacityChange("07", DISCHARGE_2026_12_07, DISCHARGE_2026_12_07_COUNT, 81, 27, 4.0f,
+                      true);
+}
+
+void test_capacity_change_08() {
+  checkCapacityChange("08", DISCHARGE_2026_12_08, DISCHARGE_2026_12_08_COUNT, 81, 27, 3.0f, false);
+}
+
+void test_capacity_change_08_5s() {
+  checkCapacityChange("08_5s", DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 50, 22, 4.0f,
+                      true);
+}
+
+// Adding the first real 250 mAh discharge:
+// 1. From the clip's /bat.csv take the lines after the last `# start 5s` of that discharge and
+//    keep columns 1, 2, 5 and 6 (t_s, raw, saving, wifi).
+// 2. Save them as data/discharge-YYYY-MM-DD-250.csv with two header comment lines like the
+//    other fixtures (the 250 mAh cell, and the state read from the clip before the run), add it
+//    to FIXTURES in tools/discharge_header.py and run `python3 tools/discharge_header.py`.
+// 3. Add a test calling runCapacity(rows, n, 1, 1, start) with the state the clip printed
+//    before the run: rates = base from `battery` then wifi, saving, auto (0.53f, -0.20f, 0.23f
+//    if not printed); curve from `curve`; wifiStepMv / savingRiseMv from `battery` (50 / 22 on
+//    the clip today); asLogged = true, as the rows are the clip's own readings, with
+//    autoLoads = true, as a real run has detection on, and holdSteps = false, as the clip
+//    learns its own steps. Assert a, e, f, and mean / early against the 08_5s 1x baseline with
+//    the margins above.
+//
+// The call a real 250 mAh log makes: the rows as the clip recorded them, a stored curve, the
+// clip's own steps learned as it switches its loads, and detection on. Only the plumbing is
+// claimed here; its accuracy is not.
+void test_capacity_runner_accepts_a_clip_state() {
+  int16_t curve[11];
+  for (int i = 0; i < 11; i++) curve[i] = LIPO_DEFAULT_CURVE.mv[i];
+  const CapacityStart start = {STALE_RATES, 4, curve, 11, 50, 22, false, true, true};
+  CapacityRun run =
+      runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1, start);
+  char msg[200];
+  // The library promises the shown percent never rises on battery.
+  capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "rises", (float)run.rises, 0.0f);
+  TEST_ASSERT_EQUAL_MESSAGE(0, run.rises, msg);
+  // Low must fire, and never before the true charge is under 15 %.
+  capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "lowTruth", run.lowTruth, 15.0f);
+  TEST_ASSERT_TRUE_MESSAGE(run.lowTruth != -1 && run.lowTruth <= 15.0f, msg);
+  // Every detected step was closed by its own return: none is open or offset at the end.
+  capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "autoOpen", (float)run.autoOpen, 0.0f);
+  TEST_ASSERT_EQUAL_MESSAGE(0, run.autoOpen, msg);
+  capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "autoOffsetMv",
+                  (float)run.autoOffsetMv, 0.0f);
+  TEST_ASSERT_EQUAL_MESSAGE(0, run.autoOffsetMv, msg);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_lipo_percent_follows_curve_with_rounding);
@@ -2078,5 +2692,11 @@ int main() {
   RUN_TEST(test_a_crossing_curve_adjustment_is_discarded);
   RUN_TEST(test_set_curve_mv_round_trips_and_rejects_bad_curves);
   RUN_TEST(test_invalid_curves_fall_back_to_the_default);
+  RUN_TEST(test_stretch_reader_ends_on_the_last_row);
+  RUN_TEST(test_stretch_reader_keeps_a_big_jump_a_step);
+  RUN_TEST(test_capacity_change_07);
+  RUN_TEST(test_capacity_change_08);
+  RUN_TEST(test_capacity_change_08_5s);
+  RUN_TEST(test_capacity_runner_accepts_a_clip_state);
   return UNITY_END();
 }

@@ -1,6 +1,6 @@
 {
   "name": "LipoGauge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Battery percentage of a 1-cell LiPo from voltage alone: automatic load detection and per-device learning, a Kalman filter on charge and drain, minutes left, empty detection and a self-adjusting voltage curve.",
   "keywords": [
     "battery",

@@ -538,24 +538,28 @@ void test_rates_are_reported_only_when_one_moves() {
   TEST_ASSERT_TRUE(moved.baseRate() > 1.05f);
 }
 
-// The floor for minutes left is a drain of 0.05 %/min: at it there is no estimate, just above
-// it there is one.
-void test_minutes_left_at_the_rate_floor() {
+// Minutes left is reported at a low drain too: at 0.05 %/min it is the charge over that drain,
+// not a blank. The charge is 98.5 % 30 minutes later (1 mV a minute on the 20 mV/% curve), so
+// the estimate is 98.5 / 0.05 = 1970 min.
+void test_minutes_left_at_a_low_drain() {
   const int16_t mv[] = {4000, 2000};  // 20 mV per percent
   const uint8_t pct[] = {100, 0};
   const LipoGaugeCurve linear = {mv, pct, 2};
 
-  LipoGauge atFloor(linear);
+  LipoGauge low(linear);
   const float floorRate[] = {0.05f};
-  atFloor.setRates(floorRate, 1);
+  low.setRates(floorRate, 1);
   uint32_t t = 0;
-  atFloor.update(t, 4000);
+  low.update(t, 4000);
   for (int k = 1; k <= 30; k++) {  // 30 battery minutes at exactly 0.05 %/min
     t += 60000;
-    atFloor.update(t, 4000 - k);  // 1 mV a minute
+    low.update(t, 4000 - k);  // 1 mV a minute
   }
-  TEST_ASSERT_EQUAL_FLOAT(0.05f, atFloor.baseRate());  // the feed held the rate exactly
-  TEST_ASSERT_EQUAL(-1, atFloor.minutesLeft());
+  TEST_ASSERT_EQUAL_FLOAT(0.05f, low.baseRate());  // the feed held the rate exactly
+  char msg[200];
+  snprintf(msg, sizeof msg, "low drain: minutesLeft %d, expected 1970 (1930 to 2010)",
+           low.minutesLeft());
+  TEST_ASSERT_INT_WITHIN_MESSAGE(40, 1970, low.minutesLeft(), msg);
 
   LipoGauge above(linear);
   const float justAbove[] = {0.1f};
@@ -567,6 +571,88 @@ void test_minutes_left_at_the_rate_floor() {
     above.update(t, 4000 - 2 * k);  // 2 mV a minute
   }
   TEST_ASSERT_TRUE(above.minutesLeft() > 0);
+}
+
+// A load turning on gives voltage back while the cell relaxes. That rise is not charge: the
+// drain stays 0.5 %/min, so the true charge is the first reading's percent less 0.5 a minute.
+// Once minutes left has started it must keep reporting and stay under 3x the truth, the same
+// multi-fold bar as the 250 drain (3 * charge / 0.5 minutes left).
+void test_minutes_left_after_a_declared_load_relaxes() {
+  const int16_t mv[] = {4000, 2000};  // 20 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  LipoGauge gauge(linear);
+  int load = gauge.addLoad(0);  // declared; its step adds nothing back
+  const float rates[] = {0.5f};
+  gauge.setRates(rates, 1);
+  char msg[200];
+  uint32_t t = 0;
+  gauge.update(t, 4000);
+  for (int m = 1; m <= 75; m++) {
+    t += 60000;
+    int mvAt;
+    if (m <= 30) {
+      mvAt = 4000 - 10 * m;  // 30 min at the 0.5 %/min drain
+    } else if (m <= 45) {
+      mvAt = 3700 + 5 * (m - 30);  // the load's relaxation: 15 min rising 5 mV a minute
+    } else {
+      mvAt = 3775 - 10 * (m - 45);  // and the drain again, 0.5 %/min
+    }
+    gauge.update(t, mvAt);
+    if (m == 30) gauge.setLoad(load, true, t);
+    if (m > 20) {
+      float trueCharge = 100.0f - 0.5f * (float)m;  // what the drain really left
+      int ml = gauge.minutesLeft();
+      snprintf(msg, sizeof msg, "minute %d: minutesLeft %d on a %.1f %% charge", m, ml,
+               trueCharge);
+      TEST_ASSERT_TRUE_MESSAGE(ml != -1, msg);
+      snprintf(msg, sizeof msg, "minute %d: minutesLeft %d, more than 3x the true %.1f min", m,
+               ml, 3.0f * trueCharge / 0.5f);
+      TEST_ASSERT_TRUE_MESSAGE((float)ml < 3.0f * trueCharge / 0.5f, msg);
+    }
+  }
+}
+
+// A cell that is not draining has no time left to report: the estimate stays -1, however long
+// the readings go on.
+void test_minutes_left_without_a_drain() {
+  const int16_t mv[] = {4000, 2000};  // 20 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  LipoGauge gauge(linear);  // fresh: the base rate starts at 0.8 %/min
+  char msg[200];
+  uint32_t t = 0;
+  gauge.update(t, 3700);
+  snprintf(msg, sizeof msg, "minute 0.0: minutesLeft %d on a flat cell", gauge.minutesLeft());
+  TEST_ASSERT_EQUAL_MESSAGE(-1, gauge.minutesLeft(), msg);
+  for (int i = 1; i <= 120 * 12; i++) {  // 120 min, a reading every 5 s
+    t += 5000;
+    gauge.update(t, 3700);
+    snprintf(msg, sizeof msg, "minute %.1f: minutesLeft %d on a flat cell", t / 60000.0f,
+             gauge.minutesLeft());
+    TEST_ASSERT_EQUAL_MESSAGE(-1, gauge.minutesLeft(), msg);
+  }
+}
+
+// A tiny real drain still gives a sane estimate: -1 or a value that fits the int16 the API
+// returns on AVR, never an overflow. The drain is 1 mV every 20 min, 0.0025 %/min on the 20 mV/%
+// curve: without the 0.005 %/min no-drain threshold the result would be 100 / 0.0025 = 40000,
+// beyond int16.
+void test_minutes_left_stays_in_range_at_a_tiny_drain() {
+  const int16_t mv[] = {4000, 2000};  // 20 mV per percent
+  const uint8_t pct[] = {100, 0};
+  const LipoGaugeCurve linear = {mv, pct, 2};
+  LipoGauge gauge(linear);
+  char msg[200];
+  uint32_t t = 0;
+  gauge.update(t, 4000);
+  for (int i = 1; i <= 360 * 12; i++) {  // 360 min, a reading every 5 s
+    t += 5000;
+    gauge.update(t, 4000 - (int)(t / 1200000));  // 1 mV every 20 min, 0.0025 %/min: 100 / 0.0025 = 40000 > 32767
+    int ml = gauge.minutesLeft();
+    snprintf(msg, sizeof msg, "minute %.1f: minutesLeft %d", t / 60000.0f, ml);
+    TEST_ASSERT_TRUE_MESSAGE(ml == -1 || (ml >= 0 && ml <= 32767), msg);
+  }
 }
 
 // --- replay of the two recorded discharges (lib/LipoGauge/data, via discharges.h) ---
@@ -2032,12 +2118,12 @@ void test_invalid_curves_fall_back_to_the_default() {
 // leaves them out) puts each stretch of the 5 s log at 0.31 to 0.34. Whether a real 250 mAh cell
 // shows it is open: the same log stretched 3/5 and 10x is at 0.228 and 0.195, under the same
 // battery's 0.305. Here the old rates add 0.096 over a new gauge, so for this number a swap is
-// not as good as a new gauge. The run prints leftMid for every stretch and both starts; no
-// bound is asserted on it.
+// not as good as a new gauge. Those are 0.4.1 numbers; since 0.5.0 checkOldLogMinutesLeft asserts
+// leftMid <= 0.30 on every stretch and both starts (5 s log at 5/3: 0.16 and 0.18).
 //
-// KNOWN, not asserted: on 08 at 5/3 the low warning fires 2.4 points of true charge later from
-// the old cell's rates than from a new gauge (6.6 vs 9.0 % left). Both are under the 15 % that
-// is asserted.
+// KNOWN, not asserted: on 08 at 5/3 the low warning fires 1.9 points of true charge later from
+// the old cell's rates than from a new gauge (7.1 vs 9.0 % left; 6.6 in 0.4.1). Both are under
+// the 15 % that is asserted.
 
 // How much one minute draws: normal 1, saving 0.52 and wifi 1.5 times, the numbers drawWeight()
 // uses (the replay.py capacity fit).
@@ -2280,7 +2366,12 @@ void test_stretch_reader_keeps_a_big_jump_a_step() {
 
 // What one replay shows against the truth. lowTruth and emptyTruth are -1 when that never
 // happened; leftEarly and leftMid are the mean relative minutes-left error over the readings in
-// the top and middle quarters, with the counts that gave them. autoOpen and autoOffsetMv are
+// the top and middle quarters, with the counts that gave them. leftSave is that mean while
+// saving is on and trueLeft >= 10, saveMax the largest minutesLeft / trueLeft there (blank
+// readings left out), blankMax the longest stretch of -1 in run minutes after minutes left has
+// reported (not counting the readings at empty), and worst the largest minutesLeft / trueLeft
+// over the whole run after that first report with trueLeft >= 10 and minutesLeft >= 0.
+// leftSave is -1 with no such reading; leftMid is 0 with none. autoOpen and autoOffsetMv are
 // the detected loads still open after the last reading and the mV they added back then.
 struct CapacityRun {
   float mean, early;
@@ -2290,6 +2381,11 @@ struct CapacityRun {
   int leftEarlyCount;
   float leftMid;
   int leftMidCount;
+  float leftSave;
+  int leftSaveCount;
+  float saveMax;
+  float blankMax;
+  float worst;
   int autoOpen;
   int autoOffsetMv;
 };
@@ -2345,6 +2441,10 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
   int readings = 0, earlyCount = 0, rises = 0, prevPercent = -1;
   float leftEarlySum = 0, leftMidSum = 0;
   int leftEarlyCount = 0, leftMidCount = 0;
+  float leftSaveSum = 0, saveMax = 0, blankMax = 0, worst = 0;
+  int leftSaveCount = 0;
+  bool leftReported = false;
+  double blankStart = -1;
   CapacityRun run = {};
   run.lowTruth = -1;
   run.emptyTruth = -1;
@@ -2391,6 +2491,30 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
         leftMidCount++;
       }
     }
+    // The minutes-left metrics after a load change (see KNOWN above): once the estimate has
+    // spoken, a blank stretch reads as broken; while saving, how far it runs long; over the
+    // whole run, the worst overestimate. As in the diagnosis harness, a reading at empty is
+    // not part of the blank stretch.
+    if (ml != -1) leftReported = true;
+    if (leftReported && !gauge.empty()) {
+      if (ml == -1) {
+        if (blankStart < 0) blankStart = reading.t;
+      } else {
+        blankStart = -1;
+      }
+      if (blankStart >= 0) {
+        float blank = (float)((reading.t - blankStart) / 60.0);
+        if (blank > blankMax) blankMax = blank;
+      }
+    }
+    if (trueLeft >= 10.0f && ml >= 0) {
+      if (reading.row.saving) {
+        leftSaveSum += fabsf(ml - trueLeft) / trueLeft;
+        leftSaveCount++;
+        if (ml / trueLeft > saveMax) saveMax = ml / trueLeft;
+      }
+      if (leftReported && ml / trueLeft > worst) worst = ml / trueLeft;
+    }
     readings++;
     prev = reading;
     havePrev = true;
@@ -2406,6 +2530,11 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
   run.leftEarlyCount = leftEarlyCount;
   run.leftMid = leftMidCount ? leftMidSum / leftMidCount : 0;
   run.leftMidCount = leftMidCount;
+  run.leftSave = leftSaveCount ? leftSaveSum / leftSaveCount : -1;
+  run.leftSaveCount = leftSaveCount;
+  run.saveMax = saveMax;
+  run.blankMax = blankMax;
+  run.worst = worst;
   run.autoOpen = gauge.autoOpenCount();
   run.autoOffsetMv = gauge.autoOffsetMv();
   return run;
@@ -2416,6 +2545,56 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
 static void capacityMessage(char *out, size_t size, const char *log, const char *factor,
                             const char *start, const char *metric, float value, float bound) {
   snprintf(out, size, "%s %s %s: %s %.3f, bound %.3f", log, factor, start, metric, value, bound);
+}
+
+// The new minutes-left metrics of one run on a line of their own, so a whole test report shows
+// every run even after the first assertion fails.
+static void printLeftMetrics(const char *log, const char *factor, const char *start,
+                             const CapacityRun &run) {
+  printf("LEFT %s %s %s: leftMid %.3f (n %d), leftSave %.3f (n %d), saveMax %.2f, blankMax %.1f, "
+         "worst %.2f\n",
+         log, factor, start, run.leftMid, run.leftMidCount, run.leftSave, run.leftSaveCount,
+         run.saveMax, run.blankMax, run.worst);
+}
+
+// A1, A3 and A4 on an old log: once minutes left has reported, no blank stretch (blank reads
+// as broken); over the middle of the charge, within the 0.30 the suite already lives with
+// (08_5s at 1/1); and never absurd over the whole run (the guard against a filled blank).
+// A run with no minutes-left reading in the window fails rather than passing on empty sums.
+static void checkOldLogMinutesLeft(const char *log, const char *factor, const char *start,
+                                   const CapacityRun &run) {
+  char msg[200];
+  capacityMessage(msg, sizeof msg, log, factor, start, "leftMidCount", (float)run.leftMidCount,
+                  1.0f);
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, run.leftMidCount, msg);
+  capacityMessage(msg, sizeof msg, log, factor, start, "blankMax", run.blankMax, 0.0f);
+  TEST_ASSERT_TRUE_MESSAGE(run.blankMax == 0.0f, msg);
+  capacityMessage(msg, sizeof msg, log, factor, start, "leftMid", run.leftMid, 0.30f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(0.30f, run.leftMid, msg);
+  capacityMessage(msg, sizeof msg, log, factor, start, "worst", run.worst, 10.0f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(10.0f, run.worst, msg);
+}
+
+// A1, A2 and A4 on the real 250 mAh log: no blank once it has reported, the estimate right to
+// within its own size on average after saving turns on, never more than 3x there, and never
+// absurd over the whole run.
+// A run with no minutes-left reading in the window fails rather than passing on empty sums.
+static void check250MinutesLeft(const char *start, const CapacityRun &run) {
+  char msg[200];
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "leftMidCount", (float)run.leftMidCount,
+                  1.0f);
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, run.leftMidCount, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "leftSaveCount", (float)run.leftSaveCount,
+                  1.0f);
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, run.leftSaveCount, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "blankMax", run.blankMax, 0.0f);
+  TEST_ASSERT_TRUE_MESSAGE(run.blankMax == 0.0f, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "leftSave", run.leftSave, 0.75f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(0.75f, run.leftSave, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "saveMax", run.saveMax, 3.0f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(3.0f, run.saveMax, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", start, "worst", run.worst, 10.0f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(10.0f, run.worst, msg);
 }
 
 // One log: B is the same battery at 1/1 from the old cell's rates; at each stretch, S starts
@@ -2458,6 +2637,8 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
     snprintf(msg, sizeof msg, "%s 1/1 stale: emptyTruth %.3f, must not be -1", log, b.emptyTruth);
     TEST_ASSERT_TRUE_MESSAGE(b.emptyTruth != -1, msg);
   }
+  printLeftMetrics(log, "1/1", "stale", b);
+  checkOldLogMinutesLeft(log, "1/1", "stale", b);
 
   // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
   // the log end.
@@ -2561,6 +2742,11 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
                       0.05f);
       TEST_ASSERT_TRUE_MESSAGE(leftGap <= 0.05f, msg);
     }
+
+    printLeftMetrics(log, factor, "stale", s);
+    printLeftMetrics(log, factor, "fresh", n);
+    checkOldLogMinutesLeft(log, factor, "stale", s);
+    checkOldLogMinutesLeft(log, factor, "fresh", n);
   }
 }
 
@@ -2666,6 +2852,12 @@ void test_real_250_mah_first_discharge() {
   snprintf(msg, sizeof msg, "250 1/1 clip-fresh: KNOWN leftEarly gap %.3f (0.4.1 bound 0.050)",
            fabsf(c.leftEarly - n.leftEarly));
   TEST_MESSAGE(msg);
+  // The minutes-left fix on the real cell: no blank once it has reported, and after saving
+  // turns on no multi-fold overestimate (A1, A2 and A4).
+  printLeftMetrics("250", "1/1", "clip", c);
+  printLeftMetrics("250", "1/1", "fresh", n);
+  check250MinutesLeft("clip", c);
+  check250MinutesLeft("fresh", n);
 }
 
 // The call a real 250 mAh log makes: the rows as the clip recorded them, a stored curve, the
@@ -2690,6 +2882,8 @@ void test_capacity_runner_accepts_a_clip_state() {
   capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "autoOffsetMv",
                   (float)run.autoOffsetMv, 0.0f);
   TEST_ASSERT_EQUAL_MESSAGE(0, run.autoOffsetMv, msg);
+  printLeftMetrics("08_5s", "1/1", "clip", run);
+  checkOldLogMinutesLeft("08_5s", "1/1", "clip", run);
 }
 
 int main() {
@@ -2729,7 +2923,10 @@ int main() {
   RUN_TEST(test_gauge_fake_then_real_restarts_the_averages);
   RUN_TEST(test_gauge_empty_follows_a_custom_curves_zero_point);
   RUN_TEST(test_rates_are_reported_only_when_one_moves);
-  RUN_TEST(test_minutes_left_at_the_rate_floor);
+  RUN_TEST(test_minutes_left_at_a_low_drain);
+  RUN_TEST(test_minutes_left_after_a_declared_load_relaxes);
+  RUN_TEST(test_minutes_left_without_a_drain);
+  RUN_TEST(test_minutes_left_stays_in_range_at_a_tiny_drain);
   RUN_TEST(test_replay_2026_12_07_follows_the_weighted_charge);
   RUN_TEST(test_replay_2026_12_08_follows_the_weighted_charge);
   RUN_TEST(test_minutes_left_at_60_minutes_matches_the_clip);

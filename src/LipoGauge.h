@@ -127,7 +127,7 @@ class LipoGauge {
   int rawMv() const;        // the last reading
   int correctedMv() const;  // the last reading with the active loads added back
   // Charge divided by the drain now, in minutes: -1 until 20 battery minutes are seen, while
-  // the drain is not positive, or on USB.
+  // neither that drain nor half the run's average reaches 0.005 %/min, or on USB.
   int minutesLeft() const;
 
  private:
@@ -199,6 +199,7 @@ class LipoGauge {
   uint32_t filterAt_ = 0;          // the last reading the filter saw
   bool restartPending_ = true;     // the first battery reading starts the filter
   float batteryMin_ = 0;           // battery minutes since the last restart
+  float startCharge_ = 0;          // x_[0] at that restart: the run's average drain starts here
   float callMin_ = 0;              // battery minutes since the last rates callback
   float reported_[MAX_STATE - 1];  // the rates as they were last handed to the app
   void (*rates_)(const float *rates, int count) = nullptr;

@@ -75,9 +75,13 @@ constexpr float FILTER_REPORT_RATE = 0.05f;
 constexpr float FILTER_REPORT_FLOOR = 0.2f;
 // A stored rate beyond this is not this device's: the app's Preferences could be corrupt.
 constexpr float FILTER_RATE_LIMIT = 20.0f;
-// Minutes left needs a run of battery long enough for the rate to mean something, and a drain.
+// A load can take at most half the base drain off, and minutes left uses at least half the
+// run's average drain: the clip's lowest-drain state draws 0.52 of its base.
+constexpr float FILTER_DRAIN_SHARE = 0.5f;
+// Minutes left needs a run of battery long enough for the rate to mean something, and a drain:
+// below this there is no measurable drain, and 100 / 0.005 = 20000 min fits a 16-bit int.
 constexpr float FILTER_LEFT_MIN = 20.0f;
-constexpr float FILTER_MIN_RATE = 0.05f;
+constexpr float FILTER_NO_DRAIN = 0.005f;
 // A session point takes the samples within 2 points of it. The minutes are integers and the
 // rate a float, so a sample mathematically at exactly 2.00 points can compute to 2.000004;
 // the slack keeps it in, while a 2.01 point is 100 times farther out.
@@ -475,6 +479,12 @@ void LipoGauge::update(uint32_t now, int rawMv) {
       callMin_ += minutes;
       // A load just changed: its voltage has not settled, so only time counts.
       if (!settling) measure(correctedMv_);
+      // A load can take at most half the base drain off: the voltage the cell gives back
+      // after a change must not be learned as a negative drain that cancels the real one.
+      float lo = -(1.0f - FILTER_DRAIN_SHARE) * (x_[1] > 0.0f ? x_[1] : 0.0f);
+      for (int i = 2; i < stateCount(); i++) {
+        if (x_[i] < lo) x_[i] = lo;
+      }
       if (x_[0] < 0) x_[0] = 0;
       if (x_[0] > 100) x_[0] = 100;
       percent_ = lipoShownPercent(roundCharge(), percent_, true);
@@ -516,10 +526,15 @@ int LipoGauge::rawMv() const { return rawMv_; }
 
 int LipoGauge::correctedMv() const { return correctedMv_; }
 
+// Charge divided by the drain now, in minutes: the run's average drain is a floor for the rate,
+// so a load's relaxation cannot blank the estimate or stretch it far. -1 before 20 battery
+// minutes, on USB, or when there is no measurable drain.
 int LipoGauge::minutesLeft() const {
   if (charging_ || batteryMin_ < FILTER_LEFT_MIN) return -1;
+  float avg = (startCharge_ - x_[0]) / batteryMin_;
   float rate = currentRate();
-  if (rate <= FILTER_MIN_RATE) return -1;
+  if (rate < FILTER_DRAIN_SHARE * avg) rate = FILTER_DRAIN_SHARE * avg;
+  if (rate < FILTER_NO_DRAIN) return -1;
   return (int)(x_[0] / rate + 0.5f);
 }
 
@@ -543,6 +558,7 @@ float LipoGauge::currentRate() const {
 void LipoGauge::restartFilter(int correctedMv, uint32_t now) {
   int n = stateCount();
   x_[0] = curvePercent(correctedMv, curve_);
+  startCharge_ = x_[0];  // the run's average drain is measured from here
   for (int i = 0; i < n; i++) {
     for (int j = 0; j < n; j++) P_[i][j] = 0.0f;
   }

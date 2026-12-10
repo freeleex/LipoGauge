@@ -107,7 +107,9 @@ declared load that is already on at boot, so power-up is not learned as a change
 `readBatteryMv()` averages `analogReadMilliVolts()` and multiplies by the divider; the example
 shows a 1:2 divider and 16 samples. `percent()` is -1 before the first reading, `low()` is
 hysteretic (15 % down, 18 % up, never on USB), and `minutesLeft()` is -1 until 20 battery
-minutes, on USB, or while the drain is not positive. `setFake(mv)` / `clearFake()` override the
+minutes, on USB, or when there is no measurable drain (under 0.005 %/min). Since 0.5.0 a low drain
+is not blank: the drain it divides by is at least half the run's average drain. `setFake(mv)` /
+`clearFake()` override the
 reading for development: a fake is already corrected and is never learned from or counted as
 empty. `correctedMv()` is there for a discharge log; `baseRate()`, `loadRate()` and `autoRate()`
 report the learned drains.
@@ -172,7 +174,12 @@ clears the open loads and the readings they were measured from.
 
 **Kalman filter.** The state is the charge in % plus a drain in %/min: a base rate, one rate
 per declared load and one for the detected loads, added while the load is on (so saving's rate
-is negative; the detected one only while a detected load is drawing current). Every reading
+is negative; the detected one only while a detected load is drawing current). After each
+measurement a load's rate (declared or detected) is kept at or above minus half the base rate: the
+voltage a cell gives back after a load change cannot be learned as a negative drain that cancels
+the real one. Half because the clip's lowest-drain state, saving, draws 0.52 of its base drain in
+the logs. `minutesLeft()` divides the charge by the drain now, but by at least half the run's
+average drain since the last unplug or restart, for the same reason. Every reading
 predicts the charge with the active rates, then measures it against the curve's percentage
 weighted by the curve's local slope: 15 mV of noise costs little charge on a steep segment, so
 the voltage is trusted there and time where the curve is flat. The shown percentage never
@@ -248,13 +255,15 @@ charge, and empty fires at most 1.5 points of true charge earlier than on the sa
 counting the same battery's as at least 2 %. Over the first quarter of the charge `minutesLeft()`
 stays within 0.15 relative error of the same battery's at 5/3 and 10x, from both starts.
 
-`minutesLeft()` in the middle of the charge is not covered. Its relative error there, from the
-old rates and from a new gauge: on the 5 s log 0.56 and 0.47 at 5/3, 0.23 and 0.24 at 3/5, 0.20
-and 0.20 at 10x, against 0.31 on the same battery; on the other two logs at most 0.25. At 5/3 on
-the 5 s log the old rates add 0.10 over a new gauge, so there a swap is not as good as a new
-gauge. A one-off diagnosis outside the tests points at the library: the drain rates start
-learning again 60 s after a load change, while after saving mode turns on the voltage is still
-recovering for about ten minutes. The first real 250 mAh discharge, below, shows it worse.
+`minutesLeft()` in the middle of the charge is asserted since 0.5.0: at most 0.30 relative error on
+every stretched run and start the tests replay. Measured: on the 5 s log 0.16 and 0.18 at 5/3 (old
+rates and new gauge), 0.21 and 0.24 at 3/5, 0.18 and 0.19 at 10x, against 0.17 to 0.20 on the same
+battery; on the other two logs at most 0.16. In 0.4.1 the 5 s log at 5/3 read 0.56 and 0.47: the
+drain rates learned the voltage that comes back for about ten minutes after saving mode turns on
+as a negative drain. 0.5.0 bounds a load's rate at minus half the base rate and makes
+`minutesLeft()` divide by at least half the run's average drain, so it is never blank once it has
+started and, in these replays, never more than 5 times the true minutes while at least 10 true
+minutes are left.
 
 Not covered by the stretched logs: a stretched log is the same cell discharging slower, with the
 150 mAh cell's load steps and curve.
@@ -264,21 +273,24 @@ ending on the clip's own empty) refutes part of that. Replayed as recorded, from
 clip had and from a new gauge:
 
 - The shown percentage reads high, by 7 to 15 points in the middle of the charge: mean error
-  6.6 and 6.8 points (7.1 over the first quarter), against 3.3 (1.0) on the 150 mAh cell, so the
+  6.5 and 6.6 points (7.1 over the first quarter), against 3.3 (1.0) on the 150 mAh cell, so the
   half-point claim above does not hold for a real new cell. A new gauge with the default curve is
   as far off, so the cause is the curve: the new cell holds its voltage higher. The curve the
   clip learned after this discharge brings the replay's mean to 4.8; whether more discharges
   close the rest is open.
 - No reset is needed: the clip's own state and a new gauge agree within 0.2 points (mean and
   first quarter).
-- The low warning fired at 14.9 % true charge from the clip's state (8.7 % from a new gauge),
+- The low warning fired at 14.9 % true charge from the clip's state (9.3 % from a new gauge),
   just under the 15 % bound. Empty fired on the cut-off the reference ends at, which says nothing
   about charge left in the cell beyond it.
-- `minutesLeft()` is far off on this cell: over the first quarter 1.50 and 1.29 relative error
+- `minutesLeft()` is far off on this cell over the first quarter: 1.50 and 1.30 relative error
   (too long; the base rate learns 0.37 %/min while the voltage barely moves), against 0.13 on the
-  150 mAh cell, and the two starts differ by 0.21. After saving mode turns on it shows nothing
-  for 11 minutes and then about 3 to 7 times the true minutes from the clip's state (5 to 8
-  from a new gauge), more in the last minutes.
+  150 mAh cell, and the two starts differ by 0.20; in the middle of the charge 0.66 and 0.55. The
+  cause is the curve, as for the percentage; 0.5.0 does not change it. After saving mode turns on,
+  0.4.1 showed nothing for 11 minutes and then 3 to 7 times the true minutes (5 to 8 from a new
+  gauge). 0.5.0 shows a value throughout: on average 0.39 relative error from the clip's state and
+  0.62 from a new gauge, at most 1.9 and 2.4 times the true minutes while at least 10 are left.
+  The test asserts at most 0.75 on average and 3 times; the 0.75 was set after measuring.
 - The load steps are smaller on this cell (wifi about 20 to 30 mV in the middle of the charge,
   against 29 to 54 on the 150 mAh cell); the clip learned them as it went (wifi 38 to 41 mV).
 - It gave 1.23 times the 150 mAh cell's weighted run time, not 5/3, at a similar load.

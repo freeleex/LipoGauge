@@ -254,12 +254,39 @@ and 0.20 at 10x, against 0.31 on the same battery; on the other two logs at most
 the 5 s log the old rates add 0.10 over a new gauge, so there a swap is not as good as a new
 gauge. A one-off diagnosis outside the tests points at the library: the drain rates start
 learning again 60 s after a load change, while after saving mode turns on the voltage is still
-recovering for about ten minutes. How a real 250 mAh cell behaves stays open until a real
-discharge of it is added.
+recovering for about ten minutes. The first real 250 mAh discharge, below, shows it worse.
 
-Not covered: a stretched log is the same cell discharging slower. A bigger cell's smaller load steps
-(lower internal resistance) and its own curve shape are not modelled; the tests hold the steps and
-the curve at the 150 mAh values. Those stay open until a real discharge of the new cell is added.
+Not covered by the stretched logs: a stretched log is the same cell discharging slower, with the
+150 mAh cell's load steps and curve.
+
+The first real discharge of a new 250 mAh cell on the clip (2026-12-10, 138.6 min, every 5 s,
+ending on the clip's own empty) refutes part of that. Replayed as recorded, from the state the
+clip had and from a new gauge:
+
+- The shown percentage reads high, by 7 to 15 points in the middle of the charge: mean error
+  6.6 and 6.8 points (7.1 over the first quarter), against 3.3 (1.0) on the 150 mAh cell, so the
+  half-point claim above does not hold for a real new cell. A new gauge with the default curve is
+  as far off, so the cause is the curve: the new cell holds its voltage higher. The curve the
+  clip learned after this discharge brings the replay's mean to 4.8; whether more discharges
+  close the rest is open.
+- No reset is needed: the clip's own state and a new gauge agree within 0.2 points (mean and
+  first quarter).
+- The low warning fired at 14.9 % true charge from the clip's state (8.7 % from a new gauge),
+  just under the 15 % bound. Empty fired on the cut-off the reference ends at, which says nothing
+  about charge left in the cell beyond it.
+- `minutesLeft()` is far off on this cell: over the first quarter 1.50 and 1.29 relative error
+  (too long; the base rate learns 0.37 %/min while the voltage barely moves), against 0.13 on the
+  150 mAh cell, and the two starts differ by 0.21. After saving mode turns on it shows nothing
+  for 11 minutes and then about 3 to 7 times the true minutes from the clip's state (5 to 8
+  from a new gauge), more in the last minutes.
+- The load steps are smaller on this cell (wifi about 20 to 30 mV in the middle of the charge,
+  against 29 to 54 on the 150 mAh cell); the clip learned them as it went (wifi 38 to 41 mV).
+- It gave 1.23 times the 150 mAh cell's weighted run time, not 5/3, at a similar load.
+
+The test `test_real_250_mah_first_discharge` asserts what holds (never rises, low under 15 %,
+empty on the cut-off, the two starts within 0.3 and 0.5 points, detected steps closed) with
+regression ceilings on the error (7.5 mean, 8.0 first quarter) that are not accuracy claims,
+and prints the refuted bounds on every run.
 
 ## Limitations
 
@@ -280,17 +307,18 @@ the curve at the 150 mAh values. Those stay open until a real discharge of the n
 - The low warning fires after the true charge is under 15 % in every replay: at 12.8, 9.1 and
   5.7 % left on the same battery, and at 12.8, 6.6 to 9.0 and 5.8 % on the logs stretched to
   250 mAh. On the 08 log at 5/3 the old cell's rates make it fire 2.4 points later than a new
-  gauge. The reference is normalised to each log's end.
+  gauge. On the real 250 mAh discharge it fires at 14.9 % from the clip's state, 0.1 under the
+  bound, and at 8.7 % from a new gauge. The reference is normalised to each log's end.
 
 ## Data
 
-`data/` holds the two one-minute full discharges that produced the default curve plus a third
-full discharge of 2026-12-08 at one line per 5 s reading, all normalised to
-`t_s,raw_mv,saving,wifi`; `saving` and `wifi` are 1 while that state is on. The fine log is not
-the one-minute 08 discharge: it is the third full discharge of that day, four wifi pulses,
-ending at 3293 mV before the clip's empty. `tools/discharge_header.py` regenerates
-`test/test_lipogauge/discharges.h` from them, and the native test replays all three through
-the gauge.
+`data/` holds the two one-minute full discharges that produced the default curve, a third
+full discharge of 2026-12-08 at one line per 5 s reading, and the first full discharge of a new
+250 mAh cell (2026-12-10, every 5 s), all normalised to `t_s,raw_mv,saving,wifi`; `saving` and
+`wifi` are 1 while that state is on. The fine 08 log is not the one-minute 08 discharge: it is
+the third full discharge of that day, four wifi pulses, ending at 3293 mV before the clip's
+empty. `tools/discharge_header.py` regenerates `test/test_lipogauge/discharges.h` from them,
+and the native test replays all four through the gauge.
 
 ## Tests and development
 

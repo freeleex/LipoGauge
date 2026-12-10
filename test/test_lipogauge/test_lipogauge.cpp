@@ -2578,20 +2578,96 @@ void test_capacity_change_08_5s() {
                       true);
 }
 
-// Adding the first real 250 mAh discharge:
-// 1. From the clip's /bat.csv take the lines after the last `# start 5s` of that discharge and
-//    keep columns 1, 2, 5 and 6 (t_s, raw, saving, wifi).
-// 2. Save them as data/discharge-YYYY-MM-DD-250.csv with two header comment lines like the
-//    other fixtures (the 250 mAh cell, and the state read from the clip before the run), add it
-//    to FIXTURES in tools/discharge_header.py and run `python3 tools/discharge_header.py`.
-// 3. Add a test calling runCapacity(rows, n, 1, 1, start) with the state the clip printed
-//    before the run: rates = base from `battery` then wifi, saving, auto (0.53f, -0.20f, 0.23f
-//    if not printed); curve from `curve`; wifiStepMv / savingRiseMv from `battery` (50 / 22 on
-//    the clip today); asLogged = true, as the rows are the clip's own readings, with
-//    autoLoads = true, as a real run has detection on, and holdSteps = false, as the clip
-//    learns its own steps. Assert a, e, f, and mean / early against the 08_5s 1x baseline with
-//    the margins above.
+// The first real 250 mAh discharge (data/discharge-2026-12-10-250.csv), replayed as the clip
+// recorded it: asLogged, detection on, the steps learned as the clip learned them. Two starts:
+// - clip: the whole state the clip had. Curve and savingRise 22 as read on 2026-12-08 (no full
+//   discharge since); wifiDrop 38 from the log's first wifi reading (corrected 3963 - raw 3925),
+//   as boots and a 20 min run on the new cell moved it from 50; base rate 0.77, the last printed
+//   (that run moved it to a value never printed), and the load rates 0.53, -0.20, 0.23, as the
+//   clip never printed them. From this start the replay showed the clip's own logged percent on
+//   1644 of 1661 readings and within 1 on all (checked outside the tests: the fixture keeps no
+//   percent column).
+// - fresh: a new clip, the firmware's defaults: wifi 60, saving 25, default curve, no rates.
+// The reference ends where the clip's own empty fired, so here empty shows it fires on that
+// cut-off, not that the cell was really empty there.
 //
+// KNOWN, refuted by this log and not asserted (0.4.1 claimed them from stretched logs; the run
+// prints them): against the 150 mAh 08_5s log at 1/1, the mean error is 6.6 / 6.8 (clip / fresh)
+// against 3.8 (its 3.3 + 0.5), the first quarter 7.1 / 7.1 against 2.0 (its 1.0 + 1), and minutes
+// left over the first quarter 1.50 / 1.29 relative error against 0.28 (its 0.13 + 0.15), with
+// the two starts 0.21 apart against 0.05. The percent reads high, by 7 to 15 points in the middle:
+// the new cell holds its voltage above the 150 mAh curve, and a new gauge on the default curve is
+// as far off, so the curve causes it, not the old cell's state. Minutes left: in the first 20 min
+// the cell's voltage barely moves and the base rate falls to about 0.37 %/min (true about 0.79);
+// after saving turns on (6205 s, wifi off 15 s later) the saving rate learns about -1.5 %/min,
+// so minutes left is -1 for 11 min and then about 3 to 7 times too long from the clip's state
+// (5 to 8 from a new gauge), more in the last minutes.
+void test_real_250_mah_first_discharge() {
+  static const int16_t clipCurve[11] = {4048, 3898, 3797, 3685, 3601, 3549,
+                                        3516, 3485, 3446, 3381, 3275};
+  static const float clipRates[] = {0.77f, 0.53f, -0.20f, 0.23f};
+  const CapacityStart clip = {clipRates, 4, clipCurve, 11, 38, 22, false, true, true};
+  const CapacityStart fresh = {nullptr, 0, nullptr, 0, 60, 25, false, true, true};
+  // The 150 mAh cell's own run, as checkCapacityChange replays it: the baseline of the bounds.
+  const CapacityStart old = {STALE_RATES, 4, nullptr, 0, 50, 22, true, false, false};
+  CapacityRun b = runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1, old);
+  CapacityRun c =
+      runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1, clip);
+  CapacityRun n =
+      runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1, fresh);
+  char msg[240];
+  // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
+  // the log end, as in checkCapacityChange.
+  float emptyBound = (b.emptyTruth > 2.0f ? b.emptyTruth : 2.0f) + 1.5f;
+  const struct {
+    const char *name;
+    const CapacityRun *run;
+  } starts[] = {{"clip", &c}, {"fresh", &n}};
+  for (int i = 0; i < 2; i++) {
+    const char *name = starts[i].name;
+    const CapacityRun &r = *starts[i].run;
+    // The library promises the shown percent never rises on battery.
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "rises", (float)r.rises, 0.0f);
+    TEST_ASSERT_EQUAL_MESSAGE(0, r.rises, msg);
+    // Low must fire, and never before the true charge is under 15 %.
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "lowTruth", r.lowTruth, 15.0f);
+    TEST_ASSERT_TRUE_MESSAGE(r.lowTruth != -1 && r.lowTruth <= 15.0f, msg);
+    // The clip's own empty fired on this log: the replay must reach it, at the cut-off.
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "emptyTruth", r.emptyTruth, emptyBound);
+    TEST_ASSERT_TRUE_MESSAGE(r.emptyTruth != -1 && r.emptyTruth <= emptyBound, msg);
+    // Every detected step was closed by its own return: none is open or offset at the end.
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "autoOpen", (float)r.autoOpen, 0.0f);
+    TEST_ASSERT_EQUAL_MESSAGE(0, r.autoOpen, msg);
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "autoOffsetMv", (float)r.autoOffsetMv,
+                    0.0f);
+    TEST_ASSERT_EQUAL_MESSAGE(0, r.autoOffsetMv, msg);
+    // Regression ceilings, not accuracy claims: above today's 6.6 / 6.8 mean and 7.1 first
+    // quarter, as the 08_5s ceiling of 4.0 sits above its 3.3.
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "mean ceiling", r.mean, 7.5f);
+    TEST_ASSERT_TRUE_MESSAGE(r.mean <= 7.5f, msg);
+    capacityMessage(msg, sizeof msg, "250", "1/1", name, "early ceiling", r.early, 8.0f);
+    TEST_ASSERT_TRUE_MESSAGE(r.early <= 8.0f, msg);
+    // KNOWN, refuted 0.4.1 bounds (see above): printed, not asserted.
+    snprintf(msg, sizeof msg,
+             "250 1/1 %s: KNOWN mean %.3f (0.4.1 bound %.3f), early %.3f (bound %.3f), "
+             "leftEarly %.3f (n %d, bound %.3f), leftMid %.3f (n %d), low %.2f, empty %.2f",
+             name, r.mean, b.mean + 0.5f, r.early, b.early + 1.0f, r.leftEarly, r.leftEarlyCount,
+             b.leftEarly + 0.15f, r.leftMid, r.leftMidCount, r.lowTruth, r.emptyTruth);
+    TEST_MESSAGE(msg);
+  }
+  // No reset needed for the shown percent: the clip's whole state and a new gauge differ by well
+  // under one display step, the bounds checkCapacityChange uses.
+  float meanGap = fabsf(c.mean - n.mean);
+  capacityMessage(msg, sizeof msg, "250", "1/1", "clip-fresh", "mean gap", meanGap, 0.3f);
+  TEST_ASSERT_TRUE_MESSAGE(meanGap <= 0.3f, msg);
+  float earlyGap = fabsf(c.early - n.early);
+  capacityMessage(msg, sizeof msg, "250", "1/1", "clip-fresh", "early gap", earlyGap, 0.5f);
+  TEST_ASSERT_TRUE_MESSAGE(earlyGap <= 0.5f, msg);
+  snprintf(msg, sizeof msg, "250 1/1 clip-fresh: KNOWN leftEarly gap %.3f (0.4.1 bound 0.050)",
+           fabsf(c.leftEarly - n.leftEarly));
+  TEST_MESSAGE(msg);
+}
+
 // The call a real 250 mAh log makes: the rows as the clip recorded them, a stored curve, the
 // clip's own steps learned as it switches its loads, and detection on. Only the plumbing is
 // claimed here; its accuracy is not.
@@ -2698,5 +2774,6 @@ int main() {
   RUN_TEST(test_capacity_change_08);
   RUN_TEST(test_capacity_change_08_5s);
   RUN_TEST(test_capacity_runner_accepts_a_clip_state);
+  RUN_TEST(test_real_250_mah_first_discharge);
   return UNITY_END();
 }

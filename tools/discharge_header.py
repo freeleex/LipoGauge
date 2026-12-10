@@ -18,6 +18,7 @@ FIXTURES = [
     ("DISCHARGE_2026_12_07", "discharge-2026-12-07.csv"),
     ("DISCHARGE_2026_12_08", "discharge-2026-12-08.csv"),
     ("DISCHARGE_2026_12_08_5S", "discharge-2026-12-08-5s.csv"),
+    ("DISCHARGE_2026_12_10_250", "discharge-2026-12-10-250.csv"),
 ]
 
 

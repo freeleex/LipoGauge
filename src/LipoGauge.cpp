@@ -81,6 +81,10 @@ constexpr float FILTER_DRAIN_SHARE = 0.5f;
 // Minutes left needs a run of battery long enough for the rate to mean something, and a drain:
 // below this there is no measurable drain, and 100 / 0.005 = 20000 min fits a 16-bit int.
 constexpr float FILTER_LEFT_MIN = 20.0f;
+// The last 10 % is the cell's collapse: the curve's straight last segment holds charge the cell
+// gives up faster as it empties, so minutes left counts below this as the square of the share
+// left (see minutesLeft()).
+constexpr float FILTER_KNEE_PCT = 10.0f;
 constexpr float FILTER_NO_DRAIN = 0.005f;
 // A session point takes the samples within 2 points of it. The minutes are integers and the
 // rate a float, so a sample mathematically at exactly 2.00 points can compute to 2.000004;
@@ -527,15 +531,21 @@ int LipoGauge::rawMv() const { return rawMv_; }
 int LipoGauge::correctedMv() const { return correctedMv_; }
 
 // Charge divided by the drain now, in minutes: the run's average drain is a floor for the rate,
-// so a load's relaxation cannot blank the estimate or stretch it far. -1 before 20 battery
-// minutes, on USB, or when there is no measurable drain.
+// so a load's relaxation cannot blank the estimate or stretch it far, and below the last 10 %
+// the charge counts as the square of the share left, where the cell collapses. -1 before 20
+// battery minutes, on USB, or when there is no measurable drain.
 int LipoGauge::minutesLeft() const {
   if (charging_ || batteryMin_ < FILTER_LEFT_MIN) return -1;
   float avg = (startCharge_ - x_[0]) / batteryMin_;
   float rate = currentRate();
   if (rate < FILTER_DRAIN_SHARE * avg) rate = FILTER_DRAIN_SHARE * avg;
   if (rate < FILTER_NO_DRAIN) return -1;
-  return (int)(x_[0] / rate + 0.5f);
+  // The last 10 % is the cell's collapse: the curve's straight last segment holds charge the
+  // cell gives up faster as it empties, and the real discharges ran out in about the square
+  // of the share of those 10 % still left. Minutes left counts that charge so.
+  float charge = x_[0];
+  if (charge < FILTER_KNEE_PCT) charge = charge * charge / FILTER_KNEE_PCT;
+  return (int)(charge / rate + 0.5f);
 }
 
 int LipoGauge::roundCharge() const {

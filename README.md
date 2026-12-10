@@ -179,7 +179,9 @@ measurement a load's rate (declared or detected) is kept at or above minus half 
 voltage a cell gives back after a load change cannot be learned as a negative drain that cancels
 the real one. Half because the clip's lowest-drain state, saving, draws 0.52 of its base drain in
 the logs. `minutesLeft()` divides the charge by the drain now, but by at least half the run's
-average drain since the last unplug or restart, for the same reason. Every reading
+average drain since the last unplug or restart, for the same reason. Below 10 % it counts the
+last of the charge as the square of the share left, which is how the real discharges ran out.
+Every reading
 predicts the charge with the active rates, then measures it against the curve's percentage
 weighted by the curve's local slope: 15 mV of noise costs little charge on a steep segment, so
 the voltage is trusted there and time where the curve is flat. The shown percentage never
@@ -326,11 +328,12 @@ and prints the refuted bounds on every run.
 
 `data/` holds the two one-minute full discharges that produced the default curve, a third
 full discharge of 2026-12-08 at one line per 5 s reading, and the first full discharge of a new
-250 mAh cell (2026-12-10, every 5 s), all normalised to `t_s,raw_mv,saving,wifi`; `saving` and
-`wifi` are 1 while that state is on. The fine 08 log is not the one-minute 08 discharge: it is
+250 mAh cell (2026-12-10, every 5 s), normalised to `t_s,raw_mv,saving,wifi`; `saving` and
+`wifi` are 1 while that state is on. The second full discharge of that cell (2026-12-10, every
+5 s) adds the clip's logged corrected voltage as a fifth column. The fine 08 log is not the one-minute 08 discharge: it is
 the third full discharge of that day, four wifi pulses, ending at 3293 mV before the clip's
 empty. `tools/discharge_header.py` regenerates `test/test_lipogauge/discharges.h` from them,
-and the native test replays all four through the gauge.
+and the native test replays all five through the gauge.
 
 ## Tests and development
 

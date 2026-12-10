@@ -1,7 +1,9 @@
 """Turn the recorded discharge fixtures into the header the native replay test includes.
 
 The fixtures in data/ are the clip's own logs, normalised to
-t_s,raw_mv,saving,wifi and stripped of serial noise. Run this after changing one:
+t_s,raw_mv,saving,wifi and stripped of serial noise. A fixture may carry a fifth column, the
+clip's logged corrected voltage on that row, which becomes a `<NAME>_CORRECTED` array next to
+the Sample array. Run this after changing one:
 
     python3 tools/discharge_header.py
 
@@ -19,19 +21,26 @@ FIXTURES = [
     ("DISCHARGE_2026_12_08", "discharge-2026-12-08.csv"),
     ("DISCHARGE_2026_12_08_5S", "discharge-2026-12-08-5s.csv"),
     ("DISCHARGE_2026_12_10_250", "discharge-2026-12-10-250.csv"),
+    ("DISCHARGE_2026_12_10_250_B", "discharge-2026-12-10-250-b.csv"),
 ]
 
 
-def samples(path: Path) -> list[tuple[int, int, int, int]]:
-    """The fixture's (t_s, raw_mv, saving, wifi) rows; comments and blank lines are skipped."""
+def samples(path: Path) -> list[tuple[int, ...]]:
+    """The fixture's rows; comments and blank lines are skipped.
+
+    A row is t_s,raw_mv,saving,wifi; a fifth field, when the fixture has one, is corrected_mv,
+    the clip's logged corrected voltage.
+    """
     rows = []
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = [int(part) for part in line.split(",")]
-        if len(parts) != 4:
-            raise ValueError(f"{path.name}: not t_s,raw_mv,saving,wifi: {line!r}")
+        if len(parts) not in (4, 5):
+            raise ValueError(
+                f"{path.name}: not t_s,raw_mv,saving,wifi[,corrected_mv]: {line!r}"
+            )
         rows.append(tuple(parts))
     return rows
 
@@ -53,10 +62,19 @@ def header() -> str:
         "",
     ]
     for name, fixture in FIXTURES:
+        rows = samples(DATA / fixture)
+        columns = len(rows[0])
+        if any(len(row) != columns for row in rows):
+            raise ValueError(f"{fixture}: rows mix 4 and 5 columns")
         lines.append(f"constexpr Sample {name}[] = {{")
-        for t, raw, saving, wifi in samples(DATA / fixture):
+        for t, raw, saving, wifi, *_ in rows:
             lines.append(f"    {{{t}, {raw}, {saving}, {wifi}}},")
         lines.append("};")
+        if columns == 5:
+            lines.append(f"constexpr int16_t {name}_CORRECTED[] = {{")
+            for *_, corrected in rows:
+                lines.append(f"    {corrected},")
+            lines.append("};")
         lines.append(f"constexpr int {name}_COUNT = sizeof({name}) / sizeof({name}[0]);")
         lines.append("")
     return "\n".join(lines)

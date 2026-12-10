@@ -126,7 +126,8 @@ class LipoGauge {
   bool empty() const;       // 3 readings in a row at 0 %, on battery, real readings only
   int rawMv() const;        // the last reading
   int correctedMv() const;  // the last reading with the active loads added back
-  // Charge divided by the drain now, in minutes: -1 until 20 battery minutes are seen, while
+  // Charge divided by the drain now, in minutes, with the last 10 % counted as the square of
+  // the share left where the cell collapses: -1 until 20 battery minutes are seen, while
   // neither that drain nor half the run's average reaches 0.005 %/min, or on USB.
   int minutesLeft() const;
 

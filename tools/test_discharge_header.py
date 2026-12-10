@@ -25,10 +25,38 @@ class SamplesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 discharge_header.samples(path)
 
+    def test_reads_the_corrected_voltage_as_a_fifth_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "d.csv"
+            path.write_text("# a header\n0,4059,0,0,4059\n60,4031,1,0,4027\n")
+            self.assertEqual(
+                discharge_header.samples(path),
+                [(0, 4059, 0, 0, 4059), (60, 4031, 1, 0, 4027)],
+            )
+
 
 class HeaderTest(unittest.TestCase):
     def test_checked_in_header_is_what_the_fixtures_produce(self):
         self.assertEqual(discharge_header.OUT.read_text(), discharge_header.header())
+
+    def test_a_corrected_column_emits_an_array_of_the_same_count(self):
+        old_fixtures, old_data = discharge_header.FIXTURES, discharge_header.DATA
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "d.csv"
+                path.write_text("# a header\n0,4059,0,0,4059\n60,4031,1,0,4027\n")
+                discharge_header.FIXTURES = [("DEMO", "d.csv")]
+                discharge_header.DATA = Path(tmp)
+                header = discharge_header.header()
+        finally:
+            discharge_header.FIXTURES, discharge_header.DATA = old_fixtures, old_data
+        self.assertIn(
+            "constexpr int16_t DEMO_CORRECTED[] = {\n    4059,\n    4027,\n};", header
+        )
+        self.assertEqual(2, header.count("    {"))  # the Sample array's two rows
+        self.assertIn(
+            "constexpr int DEMO_COUNT = sizeof(DEMO) / sizeof(DEMO[0]);", header
+        )
 
     def test_the_five_second_discharge_is_in_the_header(self):
         rows = discharge_header.samples(

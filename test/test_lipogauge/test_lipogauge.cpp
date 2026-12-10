@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unity.h>
 
 #include "LipoGauge.h"
@@ -2371,8 +2372,10 @@ void test_stretch_reader_keeps_a_big_jump_a_step() {
 // readings left out), blankMax the longest stretch of -1 in run minutes after minutes left has
 // reported (not counting the readings at empty), and worst the largest minutesLeft / trueLeft
 // over the whole run after that first report with trueLeft >= 10 and minutesLeft >= 0.
-// leftSave is -1 with no such reading; leftMid is 0 with none. autoOpen and autoOffsetMv are
-// the detected loads still open after the last reading and the mV they added back then.
+// tail10, tail10Max and tail30 are the last-minutes metrics (see addTail()): tail10's mean and
+// largest minutesLeft / actual and how many readings it had, tail30's mean. leftSave is -1 with
+// no such reading; leftMid is 0 with none. autoOpen and autoOffsetMv are the detected loads
+// still open after the last reading and the mV they added back then.
 struct CapacityRun {
   float mean, early;
   int rises;
@@ -2386,13 +2389,38 @@ struct CapacityRun {
   float saveMax;
   float blankMax;
   float worst;
+  float tail10, tail10Max, tail30;
+  int tail10Count;
   int autoOpen;
   int autoOffsetMv;
 };
 
+// The minutes-left ratios near the end of a discharge: tail10 counts the readings one to ten
+// true minutes before the end, tail30 those ten to thirty. Each ratio is minutesLeft / actual,
+// so 1 is exact, 2 is twice too long. This is where the cell collapses and 0.5.0 ran long.
+struct TailAccumulator {
+  float sum10, max10, sum30;
+  int count10, count30;
+};
+
+static void addTail(TailAccumulator &tail, double actual, int ml) {
+  if (ml < 0) return;
+  if (actual >= 1.0 && actual < 10.0) {
+    float ratio = (float)(ml / actual);
+    tail.sum10 += ratio;
+    if (ratio > tail.max10) tail.max10 = ratio;
+    tail.count10++;
+  } else if (actual >= 10.0 && actual < 30.0) {
+    tail.sum30 += (float)(ml / actual);
+    tail.count30++;
+  }
+}
+
 // Replays the log as a cell of num/den times the capacity through a new gauge, starting from
 // start. A 1/1 run reads a 5 s log on its own grid, or as it was recorded when asLogged.
-static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
+// tEnd is the log's end in seconds, the reference the tail metrics count back from (07's is the
+// first row at or under LIPO_EMPTY_MV, see test_capacity_change_07; the others' last row).
+static CapacityRun runCapacity(const Sample *rows, int count, int num, int den, int tEnd,
                                const CapacityStart &start) {
   // A 1-row log has no discharge to replay: the truth would divide by zero and give a NaN mean.
   TEST_ASSERT_MESSAGE(count >= 2, "a capacity run needs at least two rows");
@@ -2445,6 +2473,7 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
   int leftSaveCount = 0;
   bool leftReported = false;
   double blankStart = -1;
+  TailAccumulator tail = {};
   CapacityRun run = {};
   run.lowTruth = -1;
   run.emptyTruth = -1;
@@ -2480,6 +2509,9 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
     if (run.lowTruth < 0 && gauge.low()) run.lowTruth = truth;
     // Minutes left against the minutes the charge left really lasts at the load drawing now.
     int ml = gauge.minutesLeft();
+    // The last-minutes metrics count back from the log's end on its own timeline, which only a
+    // run at the log's own rate has; a stretched reading is not a minute on the log.
+    if (num == 1 && den == 1) addTail(tail, (tEnd - reading.t) / 60.0, ml);
     float trueLeft = (float)((usedEnd - used) / weight(reading.row.saving, reading.row.wifi));
     if (ml != -1 && trueLeft > 0) {
       float leftError = fabsf(ml - trueLeft) / trueLeft;
@@ -2535,6 +2567,10 @@ static CapacityRun runCapacity(const Sample *rows, int count, int num, int den,
   run.saveMax = saveMax;
   run.blankMax = blankMax;
   run.worst = worst;
+  run.tail10 = tail.count10 ? tail.sum10 / tail.count10 : 0;
+  run.tail10Max = tail.max10;
+  run.tail10Count = tail.count10;
+  run.tail30 = tail.count30 ? tail.sum30 / tail.count30 : 0;
   run.autoOpen = gauge.autoOpenCount();
   run.autoOffsetMv = gauge.autoOffsetMv();
   return run;
@@ -2552,9 +2588,10 @@ static void capacityMessage(char *out, size_t size, const char *log, const char 
 static void printLeftMetrics(const char *log, const char *factor, const char *start,
                              const CapacityRun &run) {
   printf("LEFT %s %s %s: leftMid %.3f (n %d), leftSave %.3f (n %d), saveMax %.2f, blankMax %.1f, "
-         "worst %.2f\n",
+         "worst %.2f, tail10 %.2f max %.2f (n %d), tail30 %.2f\n",
          log, factor, start, run.leftMid, run.leftMidCount, run.leftSave, run.leftSaveCount,
-         run.saveMax, run.blankMax, run.worst);
+         run.saveMax, run.blankMax, run.worst, run.tail10, run.tail10Max, run.tail10Count,
+         run.tail30);
 }
 
 // A1, A3 and A4 on an old log: once minutes left has reported, no blank stretch (blank reads
@@ -2600,9 +2637,9 @@ static void check250MinutesLeft(const char *start, const CapacityRun &run) {
 // One log: B is the same battery at 1/1 from the old cell's rates; at each stretch, S starts
 // from those same rates and N from a new gauge. ceiling is B's regression ceiling,
 // emptyMustFire says whether this log reaches empty at all, and wifiStepMv / savingRiseMv are
-// the steps this log's own replay declares.
+// the steps this log's own replay declares. tEnd is the log's end for the 1/1 tail metrics.
 static void checkCapacityChange(const char *log, const Sample *rows, int count, int wifiStepMv,
-                                int savingRiseMv, float ceiling, bool emptyMustFire) {
+                                int savingRiseMv, int tEnd, float ceiling, bool emptyMustFire) {
   // Detection is off: stretching also stretches the device's own short dips and their distance
   // to the declared edges, which makes phantom detected loads that a real bigger battery would
   // not see. These tests isolate the learned rates.
@@ -2619,7 +2656,7 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
   } factors[] = {{"5/3", 5, 3, true}, {"3/5", 3, 5, false}, {"10/1", 10, 1, true}};
   char msg[200];
 
-  CapacityRun b = runCapacity(rows, count, 1, 1, stale);
+  CapacityRun b = runCapacity(rows, count, 1, 1, tEnd, stale);
   // Regression ceiling on the same-battery error, above today's value.
   capacityMessage(msg, sizeof msg, log, "1/1", "stale", "mean", b.mean, ceiling);
   TEST_ASSERT_TRUE_MESSAGE(b.mean <= ceiling, msg);
@@ -2639,6 +2676,18 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
   }
   printLeftMetrics(log, "1/1", "stale", b);
   checkOldLogMinutesLeft(log, "1/1", "stale", b);
+  // The last minutes, where the cell collapses and 0.5.0 ran long: the estimate must track the
+  // end at the log's own rate. 08_5s takes a looser mean and no max: saving switches on with
+  // 12 minutes left there, and the load's relaxation blurs the reading.
+  capacityMessage(msg, sizeof msg, log, "1/1", "stale", "tail10Count", (float)b.tail10Count, 0.0f);
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, b.tail10Count, msg);
+  float tail10Bound = strcmp(log, "08_5s") == 0 ? 3.0f : 2.0f;
+  capacityMessage(msg, sizeof msg, log, "1/1", "stale", "tail10", b.tail10, tail10Bound);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(tail10Bound, b.tail10, msg);
+  if (strcmp(log, "08_5s") != 0) {
+    capacityMessage(msg, sizeof msg, log, "1/1", "stale", "tail10Max", b.tail10Max, 3.0f);
+    TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(3.0f, b.tail10Max, msg);
+  }
 
   // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
   // the log end.
@@ -2646,8 +2695,8 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
 
   for (int f = 0; f < 3; f++) {
     const char *factor = factors[f].name;
-    CapacityRun s = runCapacity(rows, count, factors[f].num, factors[f].den, stale);
-    CapacityRun n = runCapacity(rows, count, factors[f].num, factors[f].den, fresh);
+    CapacityRun s = runCapacity(rows, count, factors[f].num, factors[f].den, tEnd, stale);
+    CapacityRun n = runCapacity(rows, count, factors[f].num, factors[f].den, tEnd, fresh);
 
     // The library promises the shown percent never rises on battery.
     capacityMessage(msg, sizeof msg, log, factor, "stale", "rises", (float)s.rises, 0.0f);
@@ -2751,17 +2800,20 @@ static void checkCapacityChange(const char *log, const Sample *rows, int count, 
 }
 
 void test_capacity_change_07() {
-  checkCapacityChange("07", DISCHARGE_2026_12_07, DISCHARGE_2026_12_07_COUNT, 81, 27, 4.0f,
+  // 11291 s is the first row at or under LIPO_EMPTY_MV: this log ran on into brownout, under
+  // firmware without an empty cut-off, so the real discharge ends there, not at the last row.
+  checkCapacityChange("07", DISCHARGE_2026_12_07, DISCHARGE_2026_12_07_COUNT, 81, 27, 11291, 4.0f,
                       true);
 }
 
 void test_capacity_change_08() {
-  checkCapacityChange("08", DISCHARGE_2026_12_08, DISCHARGE_2026_12_08_COUNT, 81, 27, 3.0f, false);
+  checkCapacityChange("08", DISCHARGE_2026_12_08, DISCHARGE_2026_12_08_COUNT, 81, 27,
+                      DISCHARGE_2026_12_08[DISCHARGE_2026_12_08_COUNT - 1].t, 3.0f, false);
 }
 
 void test_capacity_change_08_5s() {
-  checkCapacityChange("08_5s", DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 50, 22, 4.0f,
-                      true);
+  checkCapacityChange("08_5s", DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 50, 22,
+                      DISCHARGE_2026_12_08_5S[DISCHARGE_2026_12_08_5S_COUNT - 1].t, 4.0f, true);
 }
 
 // The first real 250 mAh discharge (data/discharge-2026-12-10-250.csv), replayed as the clip
@@ -2796,11 +2848,12 @@ void test_real_250_mah_first_discharge() {
   const CapacityStart fresh = {nullptr, 0, nullptr, 0, 60, 25, false, true, true};
   // The 150 mAh cell's own run, as checkCapacityChange replays it: the baseline of the bounds.
   const CapacityStart old = {STALE_RATES, 4, nullptr, 0, 50, 22, true, false, false};
-  CapacityRun b = runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1, old);
-  CapacityRun c =
-      runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1, clip);
-  CapacityRun n =
-      runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1, fresh);
+  CapacityRun b = runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1,
+                              DISCHARGE_2026_12_08_5S[DISCHARGE_2026_12_08_5S_COUNT - 1].t, old);
+  CapacityRun c = runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1,
+                              DISCHARGE_2026_12_10_250[DISCHARGE_2026_12_10_250_COUNT - 1].t, clip);
+  CapacityRun n = runCapacity(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, 1, 1,
+                              DISCHARGE_2026_12_10_250[DISCHARGE_2026_12_10_250_COUNT - 1].t, fresh);
   char msg[240];
   // Empty must not cut the device off early; 1.5 points is the resolution of the reference at
   // the log end, as in checkCapacityChange.
@@ -2858,6 +2911,219 @@ void test_real_250_mah_first_discharge() {
   printLeftMetrics("250", "1/1", "fresh", n);
   check250MinutesLeft("clip", c);
   check250MinutesLeft("fresh", n);
+  // The last 10 minutes, where the cell collapses: the clip's state must track the end, mean
+  // and worst. A new gauge's curve is unlearned here, so its tail is printed, not bounded.
+  capacityMessage(msg, sizeof msg, "250", "1/1", "clip", "tail10", c.tail10, 2.0f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(2.0f, c.tail10, msg);
+  capacityMessage(msg, sizeof msg, "250", "1/1", "clip", "tail10Max", c.tail10Max, 3.0f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(3.0f, c.tail10Max, msg);
+}
+
+// Where a recorded replay starts: rates nullptr is a fresh gauge and curveMv nullptr the
+// library's default curve. wifiStepMv / savingRiseMv declare the two loads' steps.
+struct RecordedStart {
+  const float *rates;
+  int rateCount;
+  const int16_t *curveMv;
+  int curveCount;
+  int wifiStepMv;
+  int savingRiseMv;
+};
+
+// What a recorded replay leaves the gauge at: the next discharge's start.
+struct RecordedEnd {
+  float rates[4];  // base, the wifi load, the saving load, the auto load
+  int16_t curveMv[LipoGauge::MAX_CURVE_POINTS];
+  int curveCount;
+  int wifiStepMv;
+  int savingRiseMv;
+};
+
+// Replays rows as a clip recorded them through a gauge wired the way the firmware wires it: the
+// wifi and saving loads declared with the firmware's 60 / -25 and the start's steps, boot on
+// USB, then a load's setLoad on the row where it changes, before that row's reading; detection
+// is left on. This is the reference harness's run(). Fills minutes, percent and corrected from
+// every row (nullptr skips one), puts the first row at empty() in emptyAt (or -1) and the first
+// low() row in lowAt (or -1), counts the rows replayed in replayed, and returns the end state.
+static RecordedEnd replayRecorded(const Sample *rows, int count, const RecordedStart &start,
+                                  int *minutes, int *percent, int *corrected, int *emptyAt,
+                                  int *lowAt, int *replayed) {
+  LipoGauge gauge;
+  int wifi = gauge.addLoad(60);
+  int saving = gauge.addLoad(-25);
+  gauge.setLoadStep(wifi, start.wifiStepMv);
+  gauge.setLoadStep(saving, -start.savingRiseMv);
+  if (start.rateCount) gauge.setRates(start.rates, start.rateCount);
+  if (start.curveCount) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "the start curve was refused");
+    TEST_ASSERT_TRUE_MESSAGE(gauge.setCurveMv(start.curveMv, start.curveCount), msg);
+  }
+  // Boot on USB (charged), then unplug: one USB reading like the clip's charger.
+  gauge.update(0, 4800);
+  bool wifiOn = false, savingOn = false;
+  *emptyAt = -1;
+  *lowAt = -1;
+  *replayed = 0;
+  for (int i = 0; i < count; i++) {
+    uint32_t now = 5000 + rows[i].t * 1000;
+    if ((bool)rows[i].wifi != wifiOn) {
+      wifiOn = rows[i].wifi;
+      gauge.setLoad(wifi, wifiOn, now);
+    }
+    if ((bool)rows[i].saving != savingOn) {
+      savingOn = rows[i].saving;
+      gauge.setLoad(saving, savingOn, now);
+    }
+    gauge.update(now, rows[i].raw);
+    if (minutes) minutes[i] = gauge.minutesLeft();
+    if (percent) percent[i] = gauge.percent();
+    if (corrected) corrected[i] = gauge.correctedMv();
+    if (gauge.empty() && *emptyAt < 0) *emptyAt = i;
+    if (gauge.low() && *lowAt < 0) *lowAt = i;
+    (*replayed)++;
+  }
+  RecordedEnd end;
+  end.rates[0] = gauge.baseRate();
+  end.rates[1] = gauge.loadRate(wifi);
+  end.rates[2] = gauge.loadRate(saving);
+  end.rates[3] = gauge.autoRate();
+  end.curveCount = gauge.curveCount();
+  for (int i = 0; i < end.curveCount; i++) end.curveMv[i] = gauge.curveMv(i);
+  end.wifiStepMv = gauge.loadStep(wifi);
+  end.savingRiseMv = -gauge.loadStep(saving);
+  return end;
+}
+
+// The first row where minutes left blanked after it first reported and before empty (or -1).
+// firstRow gets the row of the first estimate, or -1 if it never reported.
+static int firstBlankRow(const int *minutes, int count, int emptyAt, int *firstRow) {
+  *firstRow = -1;
+  for (int i = 0; i < count; i++) {
+    if (*firstRow < 0 && minutes[i] != -1) *firstRow = i;
+    if (*firstRow >= 0 && (emptyAt < 0 || i < emptyAt) && minutes[i] == -1) return i;
+  }
+  return -1;
+}
+
+// The first row where the shown percent rose above the reading before it, or -1.
+static int firstPercentRise(const int *percent, int count) {
+  for (int i = 1; i < count; i++)
+    if (percent[i] > percent[i - 1]) return i;
+  return -1;
+}
+
+// One line of a run's last-minutes metrics, so a report shows every run.
+static void printTail(const char *name, const TailAccumulator &tail) {
+  printf("TAIL %s: tail10 %.2f max %.2f (n %d), tail30 %.2f (n %d)\n", name,
+         tail.count10 ? tail.sum10 / tail.count10 : 0.0f, tail.max10, tail.count10,
+         tail.count30 ? tail.sum30 / tail.count30 : 0.0f, tail.count30);
+}
+
+// The second real 250 mAh discharge (data/discharge-2026-12-10-250-b.csv), replayed as the clip
+// recorded it. The clip started it from what the first discharge had taught it, so the run is
+// chained: replay the first log from the documented state (test_real_250_mah_first_discharge)
+// and start this one from its end state. The clip's own empty fired on this log's last row, so
+// empty must first be true there. The reference of the last-minutes metrics is the log's own
+// end: (tEnd - t) / 60, tEnd the last row.
+void test_real_250_mah_second_discharge() {
+  static const int16_t clipCurve[11] = {4048, 3898, 3797, 3685, 3601, 3549,
+                                        3516, 3485, 3446, 3381, 3275};
+  static const float clipRates[] = {0.77f, 0.53f, -0.20f, 0.23f};
+  const RecordedStart first = {clipRates, 4, clipCurve, 11, 38, 22};
+  const RecordedStart fresh = {nullptr, 0, nullptr, 0, 60, 25};
+  const int count = DISCHARGE_2026_12_10_250_B_COUNT;
+  char msg[240];
+  snprintf(msg, sizeof msg, "the second discharge has %d rows, not 2386", count);
+  TEST_ASSERT_EQUAL_MESSAGE(2386, count, msg);
+  const int tEnd = DISCHARGE_2026_12_10_250_B[count - 1].t;
+  static int minutes[DISCHARGE_2026_12_10_250_B_COUNT];
+  static int percent[DISCHARGE_2026_12_10_250_B_COUNT];
+  static int corrected[DISCHARGE_2026_12_10_250_B_COUNT];
+  int emptyAt, lowAt, firstEmpty, firstLow, firstReplayed;
+  // The chained start: the state the first log's replay leaves, as the clip had it.
+  RecordedEnd learned =
+      replayRecorded(DISCHARGE_2026_12_10_250, DISCHARGE_2026_12_10_250_COUNT, first, nullptr,
+                     nullptr, nullptr, &firstEmpty, &firstLow, &firstReplayed);
+  const RecordedStart chained = {learned.rates, 4, learned.curveMv, learned.curveCount,
+                                 learned.wifiStepMv, learned.savingRiseMv};
+  int replayed;
+  replayRecorded(DISCHARGE_2026_12_10_250_B, count, chained, minutes, percent, corrected, &emptyAt,
+                 &lowAt, &replayed);
+  snprintf(msg, sizeof msg, "the replay replayed %d rows, not 2386", replayed);
+  TEST_ASSERT_EQUAL_MESSAGE(2386, replayed, msg);
+  // The replay's corrected voltage is the clip's logged corrected voltage on every row.
+  int mismatch = -1;
+  for (int i = 0; i < count; i++)
+    if (corrected[i] != DISCHARGE_2026_12_10_250_B_CORRECTED[i]) {
+      mismatch = i;
+      break;
+    }
+  if (mismatch >= 0)
+    snprintf(msg, sizeof msg, "corrected mV at row %d (t %u): gauge %d, log %d", mismatch,
+             DISCHARGE_2026_12_10_250_B[mismatch].t, corrected[mismatch],
+             DISCHARGE_2026_12_10_250_B_CORRECTED[mismatch]);
+  else
+    snprintf(msg, sizeof msg, "corrected mV matches the log on every row");
+  TEST_ASSERT_EQUAL_MESSAGE(-1, mismatch, msg);
+  // The clip's own empty fired on the last row: empty first true there, all rows replayed.
+  snprintf(msg, sizeof msg, "the first empty row is %d, not the last row %d", emptyAt, count - 1);
+  TEST_ASSERT_EQUAL_MESSAGE(count - 1, emptyAt, msg);
+  // No blank once minutes left has reported, before empty (blankMax 0).
+  int firstRow;
+  int blank = firstBlankRow(minutes, count, emptyAt, &firstRow);
+  snprintf(msg, sizeof msg, "minutes left blank at row %d after the first estimate at row %d",
+           blank, firstRow);
+  TEST_ASSERT_TRUE_MESSAGE(blank < 0, msg);
+  TEST_ASSERT_TRUE_MESSAGE(firstRow >= 0, "minutes left never reported");
+  int rise = firstPercentRise(percent, count);
+  if (rise >= 0)
+    snprintf(msg, sizeof msg, "the shown percent rose at row %d (t %u): %d after %d", rise,
+             DISCHARGE_2026_12_10_250_B[rise].t, percent[rise], percent[rise - 1]);
+  else
+    snprintf(msg, sizeof msg, "the shown percent never rose");
+  TEST_ASSERT_EQUAL_MESSAGE(-1, rise, msg);
+  snprintf(msg, sizeof msg, "the low warning never fired (row %d)", lowAt);
+  TEST_ASSERT_TRUE_MESSAGE(lowAt >= 0, msg);
+  // The last minutes: the cell collapses there, and minutes left must track it.
+  TailAccumulator tail = {};
+  for (int i = 0; i < count; i++)
+    addTail(tail, (tEnd - DISCHARGE_2026_12_10_250_B[i].t) / 60.0, minutes[i]);
+  printTail("250-b chained", tail);
+  float tail10 = tail.count10 ? tail.sum10 / tail.count10 : 0;
+  float tail30 = tail.count30 ? tail.sum30 / tail.count30 : 0;
+  capacityMessage(msg, sizeof msg, "250-b", "1/1", "chained", "tail10Count", (float)tail.count10,
+                  0.0f);
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, tail.count10, msg);
+  capacityMessage(msg, sizeof msg, "250-b", "1/1", "chained", "tail10", tail10, 1.6f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(1.6f, tail10, msg);
+  capacityMessage(msg, sizeof msg, "250-b", "1/1", "chained", "tail10Max", tail.max10, 2.5f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(2.5f, tail.max10, msg);
+  capacityMessage(msg, sizeof msg, "250-b", "1/1", "chained", "tail30", tail30, 1.3f);
+  TEST_ASSERT_LESS_OR_EQUAL_FLOAT_MESSAGE(1.3f, tail30, msg);
+  // A new clip: no blank and no rise either, but its curve is unlearned here, so its tail is
+  // printed, not bounded.
+  static int freshMinutes[DISCHARGE_2026_12_10_250_B_COUNT];
+  static int freshPercent[DISCHARGE_2026_12_10_250_B_COUNT];
+  int freshEmpty, freshLow, freshReplayed;
+  replayRecorded(DISCHARGE_2026_12_10_250_B, count, fresh, freshMinutes, freshPercent, nullptr,
+                 &freshEmpty, &freshLow, &freshReplayed);
+  blank = firstBlankRow(freshMinutes, count, freshEmpty, &firstRow);
+  snprintf(msg, sizeof msg, "fresh: minutes left blank at row %d after the estimate at row %d",
+           blank, firstRow);
+  TEST_ASSERT_TRUE_MESSAGE(blank < 0, msg);
+  TEST_ASSERT_TRUE_MESSAGE(firstRow >= 0, "fresh: minutes left never reported");
+  rise = firstPercentRise(freshPercent, count);
+  if (rise >= 0)
+    snprintf(msg, sizeof msg, "fresh: the shown percent rose at row %d (t %u): %d after %d", rise,
+             DISCHARGE_2026_12_10_250_B[rise].t, freshPercent[rise], freshPercent[rise - 1]);
+  else
+    snprintf(msg, sizeof msg, "fresh: the shown percent never rose");
+  TEST_ASSERT_EQUAL_MESSAGE(-1, rise, msg);
+  TailAccumulator freshTail = {};
+  for (int i = 0; i < count; i++)
+    addTail(freshTail, (tEnd - DISCHARGE_2026_12_10_250_B[i].t) / 60.0, freshMinutes[i]);
+  printTail("250-b fresh", freshTail);
 }
 
 // The call a real 250 mAh log makes: the rows as the clip recorded them, a stored curve, the
@@ -2868,7 +3134,8 @@ void test_capacity_runner_accepts_a_clip_state() {
   for (int i = 0; i < 11; i++) curve[i] = LIPO_DEFAULT_CURVE.mv[i];
   const CapacityStart start = {STALE_RATES, 4, curve, 11, 50, 22, false, true, true};
   CapacityRun run =
-      runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1, start);
+      runCapacity(DISCHARGE_2026_12_08_5S, DISCHARGE_2026_12_08_5S_COUNT, 1, 1,
+                  DISCHARGE_2026_12_08_5S[DISCHARGE_2026_12_08_5S_COUNT - 1].t, start);
   char msg[200];
   // The library promises the shown percent never rises on battery.
   capacityMessage(msg, sizeof msg, "08_5s", "1/1", "clip", "rises", (float)run.rises, 0.0f);
@@ -2972,5 +3239,6 @@ int main() {
   RUN_TEST(test_capacity_change_08_5s);
   RUN_TEST(test_capacity_runner_accepts_a_clip_state);
   RUN_TEST(test_real_250_mah_first_discharge);
+  RUN_TEST(test_real_250_mah_second_discharge);
   return UNITY_END();
 }

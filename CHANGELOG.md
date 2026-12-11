@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 - 2026-12-11
 
 - **Behaviour change:** `minutesLeft()` counts the last 10 % of the charge as the square of the share left. That is the cell's collapse: the curve's straight last segment holds charge the cell gives up faster as it empties, and the real discharges ran out in about that square. On the real 250 mAh cell's second full discharge, replayed from the state the first one left, the last 10 minutes average 1.46 times the true minutes (0.5.0: 2.94) and at most 2.12 (7.00), and 10 to 30 minutes out 1.13 (1.24); on the first discharge from the clip's state 1.76 and 2.22 (3.12 and 6.89); on the 150 mAh logs 0.81, 1.20 and 2.29 (1.62, 1.93 and 3.00). The shown percentage, low warning and empty are unchanged.
 - The second real full discharge of the 250 mAh cell (2026-12-10, every 5 s, the clip's own empty on the last row) is a fixture and a test. It chains the first discharge's replay end state into the new log, checks the corrected voltage against the clip's own logged value on all 2386 rows, that empty first fires on the last row, and the last-minutes bounds above. A new gauge on the same log is replayed and printed, not bounded: its curve is unlearned.
